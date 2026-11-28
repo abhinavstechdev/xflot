@@ -35,6 +35,8 @@ jobs:
   build-test-release:
     name: Build, Test & Package (Windows x64)
     runs-on: windows-latest
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
 
     steps:
       - name: Checkout repository
@@ -43,6 +45,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup MSYS2 MinGW64 (windres & GNU toolchain)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -50,6 +53,12 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
+
+      - name: Add MinGW64 tools to the Windows PATH
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: Join-Path $env:MSYS2_LOCATION 'mingw64\bin' >> $env:GITHUB_PATH
 
       - name: Setup Rust stable-x86_64-pc-windows-gnu
         uses: dtolnay/rust-toolchain@stable
@@ -72,11 +81,11 @@ jobs:
       - name: Determine release channel and monotonic build number
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           $counter = Get-Content build/build_counter.json -Raw | ConvertFrom-Json
-          $baseNum = [int64]$counter.build_number
-          $runOffset = [int64]${{ github.run_number }} + 100
-          $buildNum = [Math]::Max($baseNum, $runOffset)
+          $buildNum = [int64]$counter.build_number + [int64]$env:GITHUB_RUN_NUMBER
 
           $isTag = "${{ github.ref_type }}" -eq "tag"
           $isManual = "${{ github.event_name }}" -eq "workflow_dispatch"
@@ -87,14 +96,16 @@ jobs:
 
           if ($isTag) {
             $channel = "stable"
-            $tag = "${{ github.ref_name }}"
+            $tag = $env:GITHUB_REF_NAME
             $isPrerelease = "false"
             $publish = "true"
           } elseif ($isManual) {
             $channel = "${{ inputs.release_channel }}"
             if ($channel -eq "stable") {
               $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-              $tag = if ("${{ inputs.release_tag }}".Trim()) { "${{ inputs.release_tag }}".Trim() } else { "v$cargoVer" }
+              $requestedTag = ([string]$env:RELEASE_TAG_INPUT).Trim()
+              $tag = if ($requestedTag) { $requestedTag } else { "v$cargoVer" }
+              if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid stable release tag: $tag" }
               $isPrerelease = "false"
             } else {
               $tag = "dev-latest"
@@ -131,12 +142,13 @@ jobs:
         env:
           XFLOT_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          XFLOT_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $notes = (git log -5 --pretty=format:"- %h %s" | Out-String).Trim()
-          powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1 `
+          .\scripts\package.ps1 `
             -SkipBump `
-            -Channel "${{ steps.meta.outputs.channel }}" `
-            -ReleaseTag "${{ steps.meta.outputs.tag }}" `
+            -Channel $env:XFLOT_RELEASE_CHANNEL `
+            -ReleaseTag $env:XFLOT_RELEASE_TAG `
             -ReleaseNotes $notes
 
       - name: Upload workflow build artifacts
@@ -157,8 +169,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          XFLOT_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:XFLOT_RELEASE_TAG
           $ch = "${{ steps.meta.outputs.channel }}"
           $bnum = "${{ steps.meta.outputs.build_number }}"
           $pre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
@@ -173,29 +187,29 @@ jobs:
 
           $notesFile = "dist/RELEASE_NOTES.md"
           @"
-## $title
+          ## $title
 
-- **Channel**: ``$ch``
-- **Version**: ``v$ver`` (Build ``$bnum``)
-- **Commit**: ``$($relMeta.git_commit)``
-- **Data Schema**: ``v$($relMeta.data_schema_version)``
+          - **Channel**: ``$ch``
+          - **Version**: ``v$ver`` (Build ``$bnum``)
+          - **Commit**: ``$($relMeta.git_commit)``
+          - **Data Schema**: ``v$($relMeta.data_schema_version)``
 
-### Changes
-$($relMeta.release_notes)
+          ### Changes
+          $($relMeta.release_notes)
 
-### SHA-256 Checksums
-``````
-$(Get-Content dist/SHA256SUMS.txt -Raw)
-``````
-"@ | Out-File -Encoding utf8 $notesFile
+          ### SHA-256 Checksums
+          ``````
+          $(Get-Content dist/SHA256SUMS.txt -Raw)
+          ``````
+          "@ | Out-File -Encoding utf8 $notesFile
 
           $assets = @(
             "dist/xflot-setup-x64.exe",
             "dist/xflot-windows-x64-portable.zip",
             "dist/xflot.exe",
             "dist/xflot-cli.exe",
-            "dist/xflot-release.json",
-            "dist/SHA256SUMS.txt"
+            "dist/SHA256SUMS.txt",
+            "dist/xflot-release.json"
           )
 
           $exists = $false
@@ -218,6 +232,6 @@ $(Get-Content dist/SHA256SUMS.txt -Raw)
               gh release edit $tag --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease=false --latest
               gh release upload $tag @assets --repo "${{ github.repository }}" --clobber
             } else {
-              gh release create $tag @assets --repo "${{ github.repository }}" --title $title --notes-file $notesFile --latest
+              gh release create $tag @assets --repo "${{ github.repository }}" --target $env:GITHUB_SHA --title $title --notes-file $notesFile --latest
             }
           }
