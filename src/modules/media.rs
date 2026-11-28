@@ -36,6 +36,38 @@ use windows::Win32::UI::Shell::{
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MediaSessionInfo {
+    pub key: String,
+    pub app_id: String,
+    pub display_name: String,
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub playback_status: String,
+    pub is_playing: bool,
+    pub is_live: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub can_play: bool,
+    pub can_pause: bool,
+    pub can_seek: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MediaCommandOutcome {
+    pub ok: bool,
+    pub supported: bool,
+    pub session_key: Option<String>,
+    pub confirmed_status: String,
+    pub is_playing: bool,
+    pub position_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 enum MediaCmd {
     PlayPause(Option<String>),
@@ -45,7 +77,23 @@ enum MediaCmd {
     SwitchSession,
     Reconcile,
     UpdateConfig(MediaConfig),
+    GetSessions(mpsc::Sender<Vec<MediaSessionInfo>>),
+    SelectSessionKey(String, mpsc::Sender<Result<MediaSessionInfo, String>>),
+    ConfirmedAction {
+        session_key: Option<String>,
+        action: ConfirmedMediaAction,
+        reply: mpsc::Sender<MediaCommandOutcome>,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConfirmedMediaAction {
+    Play,
+    Pause,
+    Next,
+    Prev,
+    SeekMs(u64),
 }
 
 #[derive(Default)]
@@ -215,6 +263,62 @@ impl MediaController {
 
     pub fn update_config(&self, cfg: MediaConfig) {
         self.queue.push(MediaCmd::UpdateConfig(cfg));
+    }
+
+    pub fn get_sessions(&self, timeout: Duration) -> Vec<MediaSessionInfo> {
+        let (tx, rx) = mpsc::channel();
+        self.queue.push(MediaCmd::GetSessions(tx));
+        rx.recv_timeout(timeout).unwrap_or_default()
+    }
+
+    pub fn select_session_by_key(&self, key: String, timeout: Duration) -> Result<MediaSessionInfo, String> {
+        let (tx, rx) = mpsc::channel();
+        self.queue.push(MediaCmd::SelectSessionKey(key, tx));
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("Media session controller timed out".to_string()))
+    }
+
+    pub fn play_confirmed(&self, session_key: Option<String>, timeout: Duration) -> MediaCommandOutcome {
+        self.run_confirmed(session_key, ConfirmedMediaAction::Play, timeout)
+    }
+
+    pub fn pause_confirmed(&self, session_key: Option<String>, timeout: Duration) -> MediaCommandOutcome {
+        self.run_confirmed(session_key, ConfirmedMediaAction::Pause, timeout)
+    }
+
+    pub fn next_confirmed(&self, session_key: Option<String>, timeout: Duration) -> MediaCommandOutcome {
+        self.run_confirmed(session_key, ConfirmedMediaAction::Next, timeout)
+    }
+
+    pub fn prev_confirmed(&self, session_key: Option<String>, timeout: Duration) -> MediaCommandOutcome {
+        self.run_confirmed(session_key, ConfirmedMediaAction::Prev, timeout)
+    }
+
+    pub fn seek_confirmed(&self, session_key: Option<String>, pos_ms: u64, timeout: Duration) -> MediaCommandOutcome {
+        self.run_confirmed(session_key, ConfirmedMediaAction::SeekMs(pos_ms), timeout)
+    }
+
+    fn run_confirmed(
+        &self,
+        session_key: Option<String>,
+        action: ConfirmedMediaAction,
+        timeout: Duration,
+    ) -> MediaCommandOutcome {
+        let (tx, rx) = mpsc::channel();
+        self.queue.push(MediaCmd::ConfirmedAction {
+            session_key,
+            action,
+            reply: tx,
+        });
+        rx.recv_timeout(timeout).unwrap_or_else(|_| MediaCommandOutcome {
+            ok: false,
+            supported: false,
+            session_key: None,
+            confirmed_status: "Timeout".to_string(),
+            is_playing: false,
+            position_ms: None,
+            error: Some("Media controller timed out awaiting Windows GSMTC confirmation".to_string()),
+        })
     }
 }
 
@@ -1403,6 +1507,54 @@ unsafe fn run_gsmtc_loop(
                     need_reconcile = true;
                     event_driven_reconcile = true;
                 }
+                MediaCmd::GetSessions(reply) => {
+                    let list = build_session_info_list(
+                        &active_sessions,
+                        selected_idx,
+                        &mut id_cache,
+                        proc_cache.as_ref(),
+                    );
+                    let _ = reply.send(list);
+                }
+                MediaCmd::SelectSessionKey(key, reply) => {
+                    if let Some(pos) = active_sessions.iter().position(|(k, _)| k == &key) {
+                        selected_idx = pos;
+                        registry.select_key(Some(key.clone()));
+                        let list = build_session_info_list(
+                            &active_sessions,
+                            selected_idx,
+                            &mut id_cache,
+                            proc_cache.as_ref(),
+                        );
+                        if let Some(info) = list.into_iter().find(|i| i.key == key) {
+                            let _ = reply.send(Ok(info));
+                        } else {
+                            let _ = reply.send(Err("Session no longer active".to_string()));
+                        }
+                        last_paused_sig = None;
+                        need_reconcile = true;
+                        event_driven_reconcile = true;
+                    } else {
+                        let _ = reply.send(Err(format!("Media session '{}' not found", key)));
+                    }
+                }
+                MediaCmd::ConfirmedAction {
+                    session_key,
+                    action,
+                    reply,
+                } => {
+                    let outcome = execute_confirmed_bridge_command(
+                        &active_sessions,
+                        selected_idx,
+                        session_key.as_deref(),
+                        action,
+                        &queue,
+                    );
+                    let _ = reply.send(outcome);
+                    last_paused_sig = None;
+                    need_reconcile = true;
+                    event_driven_reconcile = true;
+                }
             }
         }
 
@@ -1788,6 +1940,297 @@ unsafe fn execute_targeted_command(
 
     let confirmed_status = read_status_kind(sess);
     confirm_playback_outcome(true, target_playing, confirmed_status)
+}
+
+fn status_kind_label(s: PlaybackStateKind) -> &'static str {
+    match s {
+        PlaybackStateKind::Closed => "Closed",
+        PlaybackStateKind::Opened => "Opened",
+        PlaybackStateKind::Changing => "Changing",
+        PlaybackStateKind::Stopped => "Stopped",
+        PlaybackStateKind::Playing => "Playing",
+        PlaybackStateKind::Paused => "Paused",
+    }
+}
+
+unsafe fn build_session_info_list(
+    active_sessions: &[(String, GlobalSystemMediaTransportControlsSession)],
+    selected_idx: usize,
+    id_cache: &mut IdentityCache,
+    procs: Option<&RunningProcesses>,
+) -> Vec<MediaSessionInfo> {
+    let mut out = Vec::with_capacity(active_sessions.len());
+    for (idx, (key, sess)) in active_sessions.iter().enumerate() {
+        if let Some(snap) = read_session_snapshot(sess, key, procs, id_cache) {
+            out.push(MediaSessionInfo {
+                key: snap.key.clone(),
+                app_id: snap.aumid.clone(),
+                display_name: snap.display_name.clone(),
+                title: snap.title.clone(),
+                artist: snap.artist.clone(),
+                album_title: snap.album_title.clone(),
+                playback_status: status_kind_label(snap.playback_status).to_string(),
+                is_playing: snap.playback_status == PlaybackStateKind::Playing,
+                is_live: classify_live_stream(&snap),
+                position_ms: snap.position_ms,
+                duration_ms: snap.duration_ms,
+                can_play: snap.can_play,
+                can_pause: snap.can_pause,
+                can_seek: snap.can_seek,
+                can_prev: snap.can_prev,
+                can_next: snap.can_next,
+                selected: idx == selected_idx,
+            });
+        }
+    }
+    out
+}
+
+unsafe fn execute_confirmed_bridge_command(
+    active_sessions: &[(String, GlobalSystemMediaTransportControlsSession)],
+    selected_idx: usize,
+    expected_key: Option<&str>,
+    action: ConfirmedMediaAction,
+    queue: &SignalQueue,
+) -> MediaCommandOutcome {
+    let picked = if let Some(ek) = expected_key {
+        active_sessions.iter().find(|(k, _)| k == ek)
+    } else {
+        active_sessions.get(selected_idx)
+    };
+    let Some((key, sess)) = picked else {
+        return MediaCommandOutcome {
+            ok: false,
+            supported: false,
+            session_key: expected_key.map(|s| s.to_string()),
+            confirmed_status: "None".to_string(),
+            is_playing: false,
+            position_ms: None,
+            error: Some("No active media session available".to_string()),
+        };
+    };
+    let Ok(info) = sess.GetPlaybackInfo() else {
+        return MediaCommandOutcome {
+            ok: false,
+            supported: false,
+            session_key: Some(key.clone()),
+            confirmed_status: "Unknown".to_string(),
+            is_playing: false,
+            position_ms: None,
+            error: Some("Failed to read session playback info".to_string()),
+        };
+    };
+    let Some(status_before) = read_status_kind(sess) else {
+        return MediaCommandOutcome {
+            ok: false,
+            supported: false,
+            session_key: Some(key.clone()),
+            confirmed_status: "Closed".to_string(),
+            is_playing: false,
+            position_ms: None,
+            error: Some("Media session is closed".to_string()),
+        };
+    };
+    let Ok(ctrls) = info.Controls() else {
+        return MediaCommandOutcome {
+            ok: false,
+            supported: false,
+            session_key: Some(key.clone()),
+            confirmed_status: status_kind_label(status_before).to_string(),
+            is_playing: status_before == PlaybackStateKind::Playing,
+            position_ms: None,
+            error: Some("Session did not expose playback capabilities".to_string()),
+        };
+    };
+
+    let can_play = ctrls.IsPlayEnabled().unwrap_or(false);
+    let can_pause = ctrls.IsPauseEnabled().unwrap_or(false);
+    let can_toggle = ctrls.IsPlayPauseToggleEnabled().unwrap_or(false);
+    let can_next = ctrls.IsNextEnabled().unwrap_or(false);
+    let can_prev = ctrls.IsPreviousEnabled().unwrap_or(false);
+    let can_seek = ctrls.IsPlaybackPositionEnabled().unwrap_or(false);
+
+    let seq_before = queue.playback_seq();
+    match action {
+        ConfirmedMediaAction::Play => {
+            if status_before == PlaybackStateKind::Playing {
+                return MediaCommandOutcome {
+                    ok: true,
+                    supported: true,
+                    session_key: Some(key.clone()),
+                    confirmed_status: "Playing".to_string(),
+                    is_playing: true,
+                    position_ms: None,
+                    error: None,
+                };
+            }
+            let op_res = if can_play {
+                sess.TryPlayAsync()
+            } else if can_toggle {
+                sess.TryTogglePlayPauseAsync()
+            } else {
+                return MediaCommandOutcome {
+                    ok: false,
+                    supported: false,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: false,
+                    position_ms: None,
+                    error: Some("Session does not support Play".to_string()),
+                };
+            };
+            let native_ok = op_res
+                .ok()
+                .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
+                .unwrap_or(false);
+            let _ = queue.wait_for_playback_confirm(seq_before, Duration::from_millis(450));
+            let st = read_status_kind(sess).unwrap_or(status_before);
+            let ok = confirm_playback_outcome(native_ok, true, Some(st));
+            MediaCommandOutcome {
+                ok,
+                supported: true,
+                session_key: Some(key.clone()),
+                confirmed_status: status_kind_label(st).to_string(),
+                is_playing: st == PlaybackStateKind::Playing,
+                position_ms: None,
+                error: if ok { None } else { Some(format!("Session remained {:?}", st)) },
+            }
+        }
+        ConfirmedMediaAction::Pause => {
+            if matches!(status_before, PlaybackStateKind::Paused | PlaybackStateKind::Stopped) {
+                return MediaCommandOutcome {
+                    ok: true,
+                    supported: true,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: false,
+                    position_ms: None,
+                    error: None,
+                };
+            }
+            let op_res = if can_pause {
+                sess.TryPauseAsync()
+            } else if can_toggle {
+                sess.TryTogglePlayPauseAsync()
+            } else {
+                return MediaCommandOutcome {
+                    ok: false,
+                    supported: false,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: status_before == PlaybackStateKind::Playing,
+                    position_ms: None,
+                    error: Some("Session does not support Pause".to_string()),
+                };
+            };
+            let native_ok = op_res
+                .ok()
+                .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
+                .unwrap_or(false);
+            let _ = queue.wait_for_playback_confirm(seq_before, Duration::from_millis(450));
+            let st = read_status_kind(sess).unwrap_or(status_before);
+            let ok = confirm_playback_outcome(native_ok, false, Some(st));
+            MediaCommandOutcome {
+                ok,
+                supported: true,
+                session_key: Some(key.clone()),
+                confirmed_status: status_kind_label(st).to_string(),
+                is_playing: st == PlaybackStateKind::Playing,
+                position_ms: None,
+                error: if ok { None } else { Some(format!("Session remained {:?}", st)) },
+            }
+        }
+        ConfirmedMediaAction::Next => {
+            if !can_next {
+                return MediaCommandOutcome {
+                    ok: false,
+                    supported: false,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: status_before == PlaybackStateKind::Playing,
+                    position_ms: None,
+                    error: Some("Session does not support Next".to_string()),
+                };
+            }
+            let ok = sess
+                .TrySkipNextAsync()
+                .ok()
+                .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
+                .unwrap_or(false);
+            let st = read_status_kind(sess).unwrap_or(status_before);
+            MediaCommandOutcome {
+                ok,
+                supported: true,
+                session_key: Some(key.clone()),
+                confirmed_status: status_kind_label(st).to_string(),
+                is_playing: st == PlaybackStateKind::Playing,
+                position_ms: None,
+                error: if ok { None } else { Some("Skip next failed".to_string()) },
+            }
+        }
+        ConfirmedMediaAction::Prev => {
+            if !can_prev {
+                return MediaCommandOutcome {
+                    ok: false,
+                    supported: false,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: status_before == PlaybackStateKind::Playing,
+                    position_ms: None,
+                    error: Some("Session does not support Previous".to_string()),
+                };
+            }
+            let ok = sess
+                .TrySkipPreviousAsync()
+                .ok()
+                .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
+                .unwrap_or(false);
+            let st = read_status_kind(sess).unwrap_or(status_before);
+            MediaCommandOutcome {
+                ok,
+                supported: true,
+                session_key: Some(key.clone()),
+                confirmed_status: status_kind_label(st).to_string(),
+                is_playing: st == PlaybackStateKind::Playing,
+                position_ms: None,
+                error: if ok { None } else { Some("Skip previous failed".to_string()) },
+            }
+        }
+        ConfirmedMediaAction::SeekMs(ms) => {
+            if !can_seek {
+                return MediaCommandOutcome {
+                    ok: false,
+                    supported: false,
+                    session_key: Some(key.clone()),
+                    confirmed_status: status_kind_label(status_before).to_string(),
+                    is_playing: status_before == PlaybackStateKind::Playing,
+                    position_ms: None,
+                    error: Some("Session does not support Seek".to_string()),
+                };
+            }
+            let ticks = (ms as i64) * 10_000;
+            let ok = sess
+                .TryChangePlaybackPositionAsync(ticks)
+                .ok()
+                .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
+                .unwrap_or(false);
+            let pos = sess.GetTimelineProperties().ok().and_then(|tl| {
+                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                let p = tl.Position().map(|t| t.Duration).unwrap_or(0);
+                Some(((p - start).max(0) / 10_000) as u64)
+            });
+            let st = read_status_kind(sess).unwrap_or(status_before);
+            MediaCommandOutcome {
+                ok,
+                supported: true,
+                session_key: Some(key.clone()),
+                confirmed_status: status_kind_label(st).to_string(),
+                is_playing: st == PlaybackStateKind::Playing,
+                position_ms: pos,
+                error: if ok { None } else { Some("Seek rejected by media session".to_string()) },
+            }
+        }
+    }
 }
 
 unsafe fn subscribe_session(

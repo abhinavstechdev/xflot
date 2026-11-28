@@ -26,6 +26,12 @@ pub enum LucideIcon {
     Languages,
     Pipette,
     BellRing,
+    // AI Bridge & Custom Widgets
+    Bot,
+    Cpu,
+    Sparkles,
+    Terminal,
+    Play,
     // UI utility glyphs
     Pin,
     Plus,
@@ -48,6 +54,11 @@ impl LucideIcon {
             Self::LayoutGrid => "Productivity Hub",
             Self::Bell => "Notifications",
             Self::Settings => "Preferences",
+            Self::Bot => "AI Agents",
+            Self::Cpu => "Compute",
+            Self::Sparkles => "AI",
+            Self::Terminal => "Terminal",
+            Self::Play => "Play",
             Self::Clipboard => "Clipboard",
             Self::FileText => "Quick Notes",
             Self::Rocket => "App Launcher",
@@ -333,5 +344,67 @@ pub unsafe fn draw_lucide_icon(
             poly(&[(3.5, 4.5), (3.5, 9.5), (8.5, 9.5)]);
             circle(12.0, 12.5, 7.5);
         }
+        LucideIcon::Bot => {
+            line(12.0, 3.0, 12.0, 6.5);
+            circle(12.0, 2.5, 1.0);
+            rrect(4.5, 6.5, 15.0, 13.0, 3.0);
+            line(2.5, 12.0, 4.5, 12.0);
+            line(19.5, 12.0, 21.5, 12.0);
+            circle(9.2, 12.5, 1.1);
+            circle(14.8, 12.5, 1.1);
+            line(9.0, 16.2, 15.0, 16.2);
+        }
+        LucideIcon::Cpu => {
+            rrect(5.5, 5.5, 13.0, 13.0, 2.0);
+            rrect(9.0, 9.0, 6.0, 6.0, 1.0);
+            line(9.0, 2.5, 9.0, 5.5);
+            line(15.0, 2.5, 15.0, 5.5);
+            line(9.0, 18.5, 9.0, 21.5);
+            line(15.0, 18.5, 15.0, 21.5);
+            line(2.5, 9.0, 5.5, 9.0);
+            line(2.5, 15.0, 5.5, 15.0);
+            line(18.5, 9.0, 21.5, 9.0);
+            line(18.5, 15.0, 21.5, 15.0);
+        }
+        LucideIcon::Sparkles => {
+            poly(&[(12.0, 3.0), (14.2, 9.8), (21.0, 12.0), (14.2, 14.2), (12.0, 21.0), (9.8, 14.2), (3.0, 12.0), (9.8, 9.8), (12.0, 3.0)]);
+        }
+        LucideIcon::Terminal => {
+            rrect(3.0, 4.0, 18.0, 16.0, 2.5);
+            poly(&[(7.0, 9.5), (10.5, 12.5), (7.0, 15.5)]);
+            line(12.5, 15.5, 17.0, 15.5);
+        }
+        LucideIcon::Play => {
+            poly(&[(7.0, 5.0), (19.0, 12.0), (7.0, 19.0), (7.0, 5.0)]);
+        }
+    }
+}
+
+pub fn lucide_from_approved(icon: crate::bridge::widgets::ApprovedIcon) -> LucideIcon {
+    use crate::bridge::widgets::ApprovedIcon;
+    match icon {
+        ApprovedIcon::Activity => LucideIcon::Activity,
+        ApprovedIcon::Bell => LucideIcon::Bell,
+        ApprovedIcon::Bot => LucideIcon::Bot,
+        ApprovedIcon::Calculator => LucideIcon::Calculator,
+        ApprovedIcon::Calendar => LucideIcon::Calendar,
+        ApprovedIcon::CheckSquare => LucideIcon::CheckSquare,
+        ApprovedIcon::Clipboard => LucideIcon::Clipboard,
+        ApprovedIcon::Clock => LucideIcon::Globe,
+        ApprovedIcon::Cpu => LucideIcon::Cpu,
+        ApprovedIcon::FileText => LucideIcon::FileText,
+        ApprovedIcon::Globe => LucideIcon::Globe,
+        ApprovedIcon::Layers => LucideIcon::Layers,
+        ApprovedIcon::LayoutGrid => LucideIcon::LayoutGrid,
+        ApprovedIcon::Music => LucideIcon::Music2,
+        ApprovedIcon::Pin => LucideIcon::Pin,
+        ApprovedIcon::Play => LucideIcon::Play,
+        ApprovedIcon::Rocket => LucideIcon::Rocket,
+        ApprovedIcon::Search => LucideIcon::Search,
+        ApprovedIcon::Settings => LucideIcon::Settings,
+        ApprovedIcon::Sparkles => LucideIcon::Sparkles,
+        ApprovedIcon::Star => LucideIcon::Star,
+        ApprovedIcon::Terminal => LucideIcon::Terminal,
+        ApprovedIcon::Timer => LucideIcon::Timer,
     }
 }

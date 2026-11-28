@@ -21,18 +21,19 @@ pub struct ThemeTokens {
 
 impl ThemeTokens {
     pub fn from_config(cfg: &Config, context_accent: Option<[u8; 3]>) -> Self {
-        let a = cfg.opacity.clamp(0.45, 1.0);
+        let a = cfg.opacity.clamp(0.15, 1.0);
+        let glass_fill_a = ((1.0 - cfg.island_glass.transparency * 0.85) * a).clamp(0.10, 0.94);
         let [ar, ag, ab] = context_accent.unwrap_or(cfg.accent_color);
         let accent = rgba(ar, ag, ab, 1.0);
-        let accent_soft = rgba(ar, ag, ab, 0.22);
+        let accent_soft = rgba(ar, ag, ab, 0.18);
 
         match cfg.background_style {
             BackgroundStyle::PureBlack => Self {
-                surface_top: rgba(8, 8, 10, a),
-                surface_bottom: rgba(5, 5, 7, a),
-                rim_top: rgba(255, 255, 255, 0.14),
-                rim_bottom: rgba(255, 255, 255, 0.05),
-                inner_glow: rgba(255, 255, 255, 0.03),
+                surface_top: rgba(7, 7, 9, a),
+                surface_bottom: rgba(4, 4, 6, a),
+                rim_top: rgba(255, 255, 255, 0.12),
+                rim_bottom: rgba(255, 255, 255, 0.04),
+                inner_glow: rgba(255, 255, 255, 0.02),
                 text_primary: rgba(246, 247, 250, 0.98),
                 text_secondary: rgba(164, 170, 184, 0.88),
                 accent,
@@ -40,40 +41,40 @@ impl ThemeTokens {
                 emerald: rgba(52, 211, 153, 1.0),
                 amber: rgba(251, 191, 36, 1.0),
                 crimson: rgba(248, 113, 113, 1.0),
-                pill_ctrl_bg: rgba(255, 255, 255, 0.08),
-                pill_ctrl_hover: rgba(255, 255, 255, 0.16),
+                pill_ctrl_bg: rgba(255, 255, 255, 0.06),
+                pill_ctrl_hover: rgba(255, 255, 255, 0.13),
             },
             BackgroundStyle::LiquidGlass => Self {
-                surface_top: rgba(16, 18, 24, a * 0.95),
-                surface_bottom: rgba(9, 10, 14, a),
-                rim_top: rgba(255, 255, 255, 0.24),
-                rim_bottom: rgba(255, 255, 255, 0.07),
-                inner_glow: rgba(255, 255, 255, 0.06),
-                text_primary: rgba(248, 250, 255, 0.98),
-                text_secondary: rgba(176, 184, 200, 0.88),
+                surface_top: rgba(22, 26, 36, glass_fill_a),
+                surface_bottom: rgba(12, 15, 22, (glass_fill_a * 1.05).min(0.95)),
+                rim_top: rgba(255, 255, 255, 0.16),
+                rim_bottom: rgba(255, 255, 255, 0.05),
+                inner_glow: rgba(255, 255, 255, 0.03),
+                text_primary: rgba(248, 250, 255, 0.99),
+                text_secondary: rgba(214, 222, 238, 0.94),
                 accent,
                 accent_soft,
                 emerald: rgba(52, 211, 153, 1.0),
                 amber: rgba(251, 191, 36, 1.0),
                 crimson: rgba(248, 113, 113, 1.0),
-                pill_ctrl_bg: rgba(255, 255, 255, 0.09),
-                pill_ctrl_hover: rgba(255, 255, 255, 0.18),
+                pill_ctrl_bg: rgba(255, 255, 255, 0.055),
+                pill_ctrl_hover: rgba(255, 255, 255, 0.13),
             },
             BackgroundStyle::SpatialGlass => Self {
-                surface_top: rgba(22, 26, 36, a * 0.90),
-                surface_bottom: rgba(11, 13, 19, a * 0.96),
-                rim_top: rgba(255, 255, 255, 0.30),
-                rim_bottom: rgba(ar, ag, ab, 0.22),
-                inner_glow: rgba(ar, ag, ab, 0.09),
+                surface_top: rgba(24, 30, 42, glass_fill_a),
+                surface_bottom: rgba(13, 16, 24, (glass_fill_a * 1.05).min(0.95)),
+                rim_top: rgba(255, 255, 255, 0.20),
+                rim_bottom: rgba(ar, ag, ab, 0.14),
+                inner_glow: rgba(ar, ag, ab, 0.05),
                 text_primary: rgba(250, 251, 255, 1.0),
-                text_secondary: rgba(182, 192, 212, 0.90),
+                text_secondary: rgba(218, 226, 242, 0.95),
                 accent,
                 accent_soft,
                 emerald: rgba(52, 211, 153, 1.0),
                 amber: rgba(251, 191, 36, 1.0),
                 crimson: rgba(248, 113, 113, 1.0),
-                pill_ctrl_bg: rgba(255, 255, 255, 0.10),
-                pill_ctrl_hover: rgba(255, 255, 255, 0.20),
+                pill_ctrl_bg: rgba(255, 255, 255, 0.06),
+                pill_ctrl_hover: rgba(255, 255, 255, 0.14),
             },
         }
     }

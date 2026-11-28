@@ -1,12 +1,36 @@
 use crate::activity::types::SysMonSample;
+use crate::bridge::permissions::BridgePermission;
+use crate::bridge::protocol::{BridgeRequest, BridgeResponse};
 use crate::core::config::{ActivityPriorityBucket, SmartActivitiesConfig};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_XFLOT_EVENT: u32 = WM_APP + 100;
 pub const WM_XFLOT_TRAY: u32 = WM_APP + 101;
+
+#[derive(Debug)]
+pub struct BridgeDispatchRequest {
+    pub request: BridgeRequest,
+    pub reply: mpsc::SyncSender<BridgeResponse>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BridgeUiAction {
+    ToggleEnabled,
+    ToggleHttpEnabled,
+    GrantWorkspace(String),
+    TogglePermission(String, BridgePermission),
+    ToggleDestructive(String),
+    RevokeClient(String),
+    ResetClient(String),
+    ResetAllPermissions,
+    DisconnectSession(u64),
+    ToggleWidgetVisible(String),
+    DeleteWidget(String),
+    ClearAuditLog,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaSourceKind {
@@ -86,6 +110,12 @@ pub enum AppEvent {
     TimerTick,
     /// Config changed from Settings UI
     ConfigUpdated,
+    /// Immediate in-memory Config sync from Settings UI (avoids disk read/write latency)
+    ApplyConfig(Box<crate::core::config::Config>),
+    /// Incoming AI Bridge request from Named Pipe / IPC worker
+    BridgeDispatch(Arc<Mutex<Option<BridgeDispatchRequest>>>),
+    /// UI control action initiated from Preferences -> AI Bridge
+    BridgeUiCommand(BridgeUiAction),
     /// Open Settings window
     OpenSettings,
     /// Toggle visibility

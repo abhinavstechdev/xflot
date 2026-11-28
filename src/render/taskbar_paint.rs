@@ -338,7 +338,10 @@ impl TaskbarPainter {
 
         // 1. Render Optical Liquid Glass Shell into shared GPU DXGI surface before D2D draw
         let mut glass_bmp = None;
-        if cfg.background_style != BackgroundStyle::PureBlack && !cfg.ultra_low_resource {
+        let skip_optical = cfg.background_style == BackgroundStyle::PureBlack
+            || cfg.taskbar_glass.preset == crate::core::config::GlassMaterialPreset::PureBlack
+            || cfg.ultra_low_resource;
+        if !skip_optical {
             if let Some((engine, origin_px, tier)) = glass.as_mut() {
                 let edge_mode = if is_edge_notch {
                     GlassEdgeMode::BottomNotch
@@ -350,7 +353,7 @@ impl TaskbarPainter {
                     drop_rect: flyout_rect,
                     edge_mode,
                     meniscus: 0.0,
-                    alpha_mul: (0.25 + 0.75 * t_vis).clamp(0.0, 1.0),
+                    alpha_mul: ((0.25 + 0.75 * t_vis) * cfg.opacity.clamp(0.15, 1.0)).clamp(0.0, 1.0),
                     accent_rgb: cfg.accent_color,
                     hover_sheen_x: hover_pos
                         .map(|(hx, _)| ((hx - dock_x) / dock_w).clamp(0.0, 1.0))
@@ -360,7 +363,9 @@ impl TaskbarPainter {
                     scale: dev.dpi / 96.0,
                     profile: cfg.taskbar_glass.clone(),
                     tier: *tier,
-                    ambient_tint_alpha: if activity.media.active { 0.09 } else { 0.0 },
+                    ambient_tint_alpha: if activity.media.active { 0.03 } else { 0.0 },
+                    self_occlude: cfg.screenshot_visibility != crate::core::config::ScreenshotVisibilityMode::HideIsland,
+                    debug_raw_backdrop: cfg.debug_show_raw_backdrop,
                 };
                 if let Ok(bmp) = engine.render_to_d2d_bitmap(dev, 1, &req) {
                     glass_bmp = Some(bmp);
@@ -384,7 +389,14 @@ impl TaskbarPainter {
             }
             if !optical_ok {
                 let drect = D2D_RECT_F { left: dock_rect.x, top: dock_rect.y, right: dock_rect.x + dock_rect.w, bottom: dock_rect.y + dock_rect.h };
-                self.brush.SetColor(&rgba(16, 20, 30, 0.86));
+                let fb_a = if cfg.background_style == BackgroundStyle::PureBlack
+                    || cfg.taskbar_glass.preset == crate::core::config::GlassMaterialPreset::PureBlack
+                {
+                    0.94 * cfg.opacity.clamp(0.15, 1.0)
+                } else {
+                    ((1.0 - cfg.taskbar_glass.transparency * 0.85) * cfg.opacity.clamp(0.15, 1.0)).clamp(0.12, 0.92)
+                };
+                self.brush.SetColor(&rgba(12, 15, 22, fb_a));
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: drect,
@@ -393,7 +405,7 @@ impl TaskbarPainter {
                     },
                     &self.brush,
                 );
-                self.brush.SetColor(&rgba(255, 255, 255, 0.24));
+                self.brush.SetColor(&rgba(255, 255, 255, 0.16));
                 ctx.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: drect,
@@ -401,11 +413,11 @@ impl TaskbarPainter {
                         radiusY: dock_rect.radius,
                     },
                     &self.brush,
-                    1.0,
+                    0.8,
                     None,
                 );
                 if let Some(fr) = flyout_rect {
-                    self.brush.SetColor(&rgba(20, 24, 34, 0.92));
+                    self.brush.SetColor(&rgba(16, 20, 28, (fb_a + 0.06).min(0.95)));
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: fr.x, top: fr.y, right: fr.x + fr.w, bottom: fr.y + fr.h },

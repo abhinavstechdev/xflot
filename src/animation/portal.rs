@@ -286,29 +286,28 @@ pub unsafe fn draw_portal_glass_indicator(
         return;
     }
 
-    // 2. Soft ambient glass depth shadow underneath indicator
-    let mut shadow_c = rgba(0, 0, 0, 0.24 * a);
-    shadow_c.a = 0.24 * a;
+    // 2. Whisper-soft ambient depth shadow underneath lens indicator
+    let mut shadow_c = rgba(0, 0, 0, 0.10 * a);
+    shadow_c.a = 0.10 * a;
     brush.SetColor(&shadow_c);
     ctx.FillRoundedRectangle(
         &D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: r.x - 1.0,
-                top: r.y + 1.5,
-                right: r.x + r.w + 1.0,
-                bottom: r.y + r.h + 2.5,
+                left: r.x - 0.5,
+                top: r.y + 1.0,
+                right: r.x + r.w + 0.5,
+                bottom: r.y + r.h + 1.8,
             },
-            radiusX: rr.radiusX + 1.0,
-            radiusY: rr.radiusY + 1.0,
+            radiusX: rr.radiusX + 0.5,
+            radiusY: rr.radiusY + 0.5,
         },
         brush,
     );
 
-    // 3. Liquid Glass translucent fill gradient (top reflection tint -> deeper bottom tint)
+    // 3. Clear optical lens capsule fill (minimal contextual tint, non-metallic)
     let mut top_col = tokens.accent;
-    top_col.a = 0.34 * a;
-    let mut bot_col = tokens.accent;
-    bot_col.a = 0.14 * a;
+    top_col.a = 0.15 * a;
+    let bot_col = rgba(255, 255, 255, 0.03 * a);
     if let Ok(grad) = make_grad(ctx, r.y, r.y + r.h, top_col, bot_col) {
         ctx.FillRoundedRectangle(&rr, &grad);
     } else {
@@ -316,41 +315,41 @@ pub unsafe fn draw_portal_glass_indicator(
         ctx.FillRoundedRectangle(&rr, brush);
     }
 
-    // 4. Top specular reflection highlight inside upper half of the glass droplet
+    // 4. Thin curved upper-edge specular glint (1.2px lens rim highlight, no plastic bar)
     if r.w > 10.0 && r.h > 8.0 {
-        let spec_h = (r.h * 0.44).max(3.0);
+        let spec_h = (r.h * 0.22).clamp(2.0, 5.0);
         let spec_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: r.x + 1.5,
-                top: r.y + 1.0,
+                top: r.y + 0.6,
                 right: r.x + r.w - 1.5,
-                bottom: r.y + 1.0 + spec_h,
+                bottom: r.y + 0.6 + spec_h,
             },
             radiusX: (rr.radiusX - 1.0).max(1.0),
             radiusY: (spec_h * 0.5).max(1.0),
         };
         if let Ok(spec_grad) = make_grad(
             ctx,
-            r.y + 1.0,
-            r.y + 1.0 + spec_h,
-            rgba(255, 255, 255, 0.24 * a),
-            rgba(255, 255, 255, 0.01 * a),
+            r.y + 0.6,
+            r.y + 0.6 + spec_h,
+            rgba(255, 255, 255, 0.16 * a),
+            rgba(255, 255, 255, 0.0),
         ) {
             ctx.FillRoundedRectangle(&spec_rr, &spec_grad);
         }
     }
 
-    // 5. Crisp Liquid Glass rim border
+    // 5. Delicate hairline optical border
     let mut rim_bot = tokens.accent;
-    rim_bot.a = 0.24 * a;
+    rim_bot.a = 0.14 * a;
     if let Ok(rim_grad) = make_grad(
         ctx,
         r.y,
         r.y + r.h,
-        rgba(255, 255, 255, 0.38 * a),
+        rgba(255, 255, 255, 0.22 * a),
         rim_bot,
     ) {
-        ctx.DrawRoundedRectangle(&rr, &rim_grad, 1.0, None);
+        ctx.DrawRoundedRectangle(&rr, &rim_grad, 0.75, None);
     }
 }
 

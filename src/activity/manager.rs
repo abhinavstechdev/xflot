@@ -3,11 +3,42 @@ use crate::activity::types::{
     NotificationView, SysMonView, TimerView,
 };
 use crate::animation::engine::IslandState;
+use crate::bridge::sessions::AgentSession;
+use crate::bridge::widgets::CustomWidget;
 use crate::core::config::{Config, FullscreenActivityPolicy, NotificationPrivacyMode};
 use crate::core::events::{NotificationAccessState, SmartActivityEvent, SysNotifyKind};
 use crate::modules::hub::ProductivityHub;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct BridgeUiView {
+    pub sessions: Vec<AgentSession>,
+    pub widgets: Vec<CustomWidget>,
+    pub subview_widgets: bool,
+}
+
+impl BridgeUiView {
+    pub fn has_compact_activity(&self) -> bool {
+        self.sessions.iter().any(|s| s.status.is_live_in_island())
+            || self
+                .widgets
+                .iter()
+                .any(|w| w.visible && w.placement == crate::bridge::widgets::WidgetPlacement::CompactBadge)
+    }
+
+    pub fn primary_session(&self) -> Option<&AgentSession> {
+        self.sessions
+            .iter()
+            .find(|s| s.status == crate::bridge::sessions::AgentStatus::WaitingForApproval)
+            .or_else(|| self.sessions.iter().find(|s| s.status.is_live_in_island()))
+            .or_else(|| self.sessions.first())
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.sessions.iter().filter(|s| s.status.is_live_in_island()).count()
+    }
+}
 
 const MAX_NOTIF_QUEUE: usize = 12;
 const DEDUP_WINDOW: Duration = Duration::from_secs(20);
@@ -37,6 +68,7 @@ pub struct ActivityManager {
     pub file_tray: FileTrayView,
     pub hub: ProductivityHub,
     pub clipboard: ClipboardView,
+    pub bridge_view: BridgeUiView,
     pub volume_level: f32,
     pub volume_muted: bool,
     pub hovered_action: Option<HitAction>,
@@ -71,6 +103,7 @@ impl ActivityManager {
             file_tray: FileTrayView::default(),
             hub: ProductivityHub::default(),
             clipboard: ClipboardView::default(),
+            bridge_view: BridgeUiView::default(),
             volume_level: vol,
             volume_muted: muted,
             hovered_action: None,
@@ -494,6 +527,7 @@ impl ActivityManager {
             HitAction::TabSelect(ActivityKind::FileTray) => Some("File Shelf"),
             HitAction::TabSelect(ActivityKind::Productivity) => Some("Productivity Hub (Alt+Space)"),
             HitAction::TabSelect(ActivityKind::Notifications) => Some("Notification Center"),
+            HitAction::TabSelect(ActivityKind::Agents) => Some("AI Agents & Widgets"),
             HitAction::OpenSettings => Some("Preferences"),
             HitAction::HubBackToGrid => Some("Back to Hub"),
             HitAction::HubToggleLayout => Some("Switch Grid / List"),
@@ -508,6 +542,7 @@ impl ActivityManager {
             || (cfg.modules.productivity && self.timer.is_compact_active())
             || (cfg.modules.file_tray && !self.file_tray.is_empty())
             || (cfg.modules.sysmon && cfg.sysmon.compact_enabled && self.sysmon.active)
+            || (cfg.ai_bridge.enabled && self.bridge_view.has_compact_activity())
     }
 
     /// Determines primary and optional split-droplet activity.
@@ -531,11 +566,15 @@ impl ActivityManager {
             return (IslandState::Expanded, self.active_tab, None);
         }
 
+        let agents_on = cfg.ai_bridge.enabled && self.bridge_view.has_compact_activity();
+
         if cfg.auto_hide.enabled && self.foreground_app_obscuring && !self.hover_revealed && !self.temp_peek_reveal {
             let primary = if cfg.modules.productivity && self.timer.is_compact_active() {
                 ActivityKind::Timer
             } else if cfg.modules.media && self.media.active {
                 ActivityKind::Media
+            } else if agents_on {
+                ActivityKind::Agents
             } else if cfg.modules.file_tray && !self.file_tray.is_empty() {
                 ActivityKind::FileTray
             } else if cfg.modules.sysmon && cfg.sysmon.compact_enabled && self.sysmon.active {
@@ -559,15 +598,22 @@ impl ActivityManager {
             if media_on {
                 return (IslandState::Split, ActivityKind::SysMon, Some(ActivityKind::Media));
             }
+            if agents_on {
+                return (IslandState::Split, ActivityKind::SysMon, Some(ActivityKind::Agents));
+            }
             return (IslandState::Compact, ActivityKind::SysMon, None);
         }
 
         // Default priority (never overrides active Media or Focus sessions):
-        // 1. Running or manually paused Focus session (+ Media or SysMon droplet)
-        // 2. Media when no active Focus session
-        // 3. File tray / Compact SysMon / Dormant
+        // 1. Running or manually paused Focus session (+ Media, Agents, or SysMon droplet)
+        // 2. Media (+ Agents or SysMon droplet)
+        // 3. Active AI Agents (+ SysMon droplet)
+        // 4. File tray / Compact SysMon / Dormant
         if timer_on && media_on {
             return (IslandState::Split, ActivityKind::Timer, Some(ActivityKind::Media));
+        }
+        if timer_on && agents_on {
+            return (IslandState::Split, ActivityKind::Timer, Some(ActivityKind::Agents));
         }
         if timer_on && sysmon_on {
             return (IslandState::Split, ActivityKind::Timer, Some(ActivityKind::SysMon));
@@ -575,11 +621,20 @@ impl ActivityManager {
         if timer_on {
             return (IslandState::Compact, ActivityKind::Timer, None);
         }
+        if media_on && agents_on {
+            return (IslandState::Split, ActivityKind::Media, Some(ActivityKind::Agents));
+        }
         if media_on && sysmon_on {
             return (IslandState::Split, ActivityKind::Media, Some(ActivityKind::SysMon));
         }
         if media_on {
             return (IslandState::Compact, ActivityKind::Media, None);
+        }
+        if agents_on && sysmon_on {
+            return (IslandState::Split, ActivityKind::Agents, Some(ActivityKind::SysMon));
+        }
+        if agents_on {
+            return (IslandState::Compact, ActivityKind::Agents, None);
         }
         if files_on {
             return (IslandState::Compact, ActivityKind::FileTray, None);
@@ -624,6 +679,14 @@ impl ActivityManager {
         if self.expanded && self.active_tab == ActivityKind::Notifications {
             return Some([251, 146, 60]);
         }
+        if self.expanded && self.active_tab == ActivityKind::Agents {
+            return Some(
+                self.bridge_view
+                    .primary_session()
+                    .map(|s| s.status.accent_rgb())
+                    .unwrap_or([168, 85, 247]),
+            );
+        }
         if self.expanded && self.active_tab == ActivityKind::Productivity {
             return Some(
                 self.hub
@@ -633,6 +696,14 @@ impl ActivityManager {
             );
         }
         let (_, primary, _) = self.resolve_layout(cfg);
+        if !self.expanded && primary == ActivityKind::Agents {
+            return Some(
+                self.bridge_view
+                    .primary_session()
+                    .map(|s| s.status.accent_rgb())
+                    .unwrap_or([168, 85, 247]),
+            );
+        }
         if !self.expanded && primary == ActivityKind::Timer {
             return Some(self.timer.mode.accent_rgb());
         }

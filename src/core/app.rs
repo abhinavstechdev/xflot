@@ -3,15 +3,23 @@ use crate::activity::types::{
     ActivityKind, BatteryStatus, HitAction, HitRegion, ShelfSourceKind, SysCardKind, TimerState,
 };
 use crate::animation::engine::{AnimationEngine, IslandState};
+use crate::bridge::dispatcher::BridgeHostContext;
+use crate::bridge::events::BridgeEventKind;
+use crate::bridge::ipc::NamedPipeServer;
+use crate::bridge::widgets::{eval_visibility, ApprovedWidgetAction, WidgetNode};
+use crate::bridge::AiBridgeState;
 use crate::core::config::{
     ClickBehavior, Config, GeometryStyle, GlassQualityMode, HoverRevealTarget, Preset,
-    ShelfViewMode, TaskbarOperatingMode, TaskbarVisibilityMode, ToolId,
+    ProductivityToolPersistence, ScreenshotVisibilityMode, ShelfViewMode, TaskbarOperatingMode,
+    TaskbarVisibilityMode, ToolId,
 };
 use crate::core::events::{
     AppEvent, EventBus, MediaSourceKind, NotificationAccessState, SmartActivityEvent, SysNotifyKind,
 };
 use crate::core::profiler::Profiler;
-use crate::integration::gaming::{classify_foreground_env, ForegroundEnv};
+use crate::integration::gaming::{
+    classify_foreground_env, is_foreground_capture_overlay, ForegroundEnv,
+};
 use crate::integration::taskbar_shell::{TaskbarShellManager, HOTKEY_RESTORE_TASKBAR_ID};
 use crate::modules::file_shelf::{start_native_drag_out, FileShelfEngine};
 use crate::modules::media::MediaController;
@@ -32,8 +40,8 @@ use crate::modules::taskbar::{
 use crate::render::device::RenderDevice;
 use crate::render::geometry::CapsuleRect;
 use crate::render::liquid_glass::{
-    exclude_window_from_capture, resolve_quality_tier, LiquidGlassEngine, QualitySignals,
-    ResolvedQualityTier,
+    resolve_quality_tier, set_external_capture_paused, set_window_capture_visibility,
+    DiagDisableFlags, GlassDiagnostics, LiquidGlassEngine, QualitySignals, ResolvedQualityTier,
 };
 use crate::render::painter::Painter;
 use crate::render::taskbar_paint::{TaskbarHitAction, TaskbarHitRegion, TaskbarPainter};
@@ -61,6 +69,27 @@ const TIMER_1S_ID: usize = 2; // 1000ms: productivity timer & sysmon (when activ
 const TIMER_HOVER_ID: usize = 3; // 90ms: active ONLY while hovered, revealed, or expanded
 const TIMER_REVEAL_ID: usize = 4; // one-shot hover activation delay in Peek mode
 const TIMER_NOTIF_EXPIRE_ID: usize = 5; // exact one-shot deadline timer for notification auto-dismiss
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandVisibilityState {
+    Hidden,
+    Compact,
+    Expanding,
+    Expanded,
+    Collapsing,
+}
+
+impl IslandVisibilityState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "Hidden",
+            Self::Compact => "Compact",
+            Self::Expanding => "Expanding",
+            Self::Expanded => "Expanded",
+            Self::Collapsing => "Collapsing",
+        }
+    }
+}
 
 pub struct App {
     cfg: Config,
@@ -97,6 +126,13 @@ pub struct App {
     vol_popup_until: Option<Instant>,
     last_frame_time: Instant,
     dirty_render: bool,
+    was_expanded: bool,
+    hub_anim_cancellations: u64,
+    ignore_next_cr: bool,
+    capture_overlay_active: bool,
+    capture_suppress_until: Option<Instant>,
+    capture_watchdog_tripped: bool,
+    diag_flags: DiagDisableFlags,
     tb_painter: Option<TaskbarPainter>,
     tb_glass_engine: Option<LiquidGlassEngine>,
     tb_device: Option<RenderDevice>,
@@ -114,21 +150,66 @@ pub struct App {
     tb_brightness_pct: u8,
     tb_dirty: bool,
     tb_last_dock_rect: CapsuleRect,
+    ai_bridge: AiBridgeState,
+    #[allow(dead_code)]
+    pipe_srv: Option<NamedPipeServer>,
 }
 
 impl App {
     pub fn new(profiler: Profiler) -> windows::core::Result<Box<Self>> {
-        let cfg = Config::load();
+        Self::new_with_diag(profiler, DiagDisableFlags::default())
+    }
+
+    pub fn new_with_diag(
+        profiler: Profiler,
+        diag: DiagDisableFlags,
+    ) -> windows::core::Result<Box<Self>> {
+        let mut cfg = Config::load();
+        if diag.custom_taskbar {
+            cfg.taskbar.mode = TaskbarOperatingMode::Disabled;
+        }
+        if diag.always_on_top {
+            cfg.always_on_top = false;
+        }
+        if diag.edge_peek {
+            cfg.auto_hide.enabled = false;
+        }
+        if diag.global_hotkeys {
+            cfg.hub.search_hotkey_enabled = false;
+        }
+        if diag.liquid_glass_backdrop {
+            cfg.glass_quality = GlassQualityMode::Eco;
+        }
         let bus = EventBus::new();
         let monitor = target_monitor(cfg.monitor_index);
         let mut window = IslandWindow::create(&monitor, &cfg)?;
-        let _ = exclude_window_from_capture(window.hwnd);
-        window.sync_global_hotkey(cfg.hub.search_hotkey_enabled);
+        let _ = set_window_capture_visibility(
+            window.hwnd,
+            !diag.capture_exclusion_flags
+                && cfg.screenshot_visibility == ScreenshotVisibilityMode::HideIsland,
+        );
+        window.sync_global_hotkey(!diag.global_hotkeys && cfg.hub.search_hotkey_enabled);
         bus.attach_hwnd(window.hwnd);
 
-        let device = RenderDevice::new(window.hwnd, window.width_px, window.height_px, window.dpi)?;
+        let origin_hint = Some((monitor.rect.left + 16, monitor.rect.top + 16));
+        let device = RenderDevice::new_for_origin(
+            window.hwnd,
+            window.width_px,
+            window.height_px,
+            window.dpi,
+            origin_hint,
+        )?;
         let painter = Painter::new(&device, &cfg)?;
-        let glass_engine = LiquidGlassEngine::new(&device.d3d_device, monitor.index).ok();
+        let mut glass_engine = if diag.liquid_glass_backdrop {
+            None
+        } else {
+            LiquidGlassEngine::new(&device.d3d_device, monitor.index).ok()
+        };
+        if let Some(ref mut g) = glass_engine {
+            if diag.dxgi_duplication {
+                g.sampler.synthetic_fallback = true;
+            }
+        }
         let mut anim = AnimationEngine::new(&cfg);
         let mut activity = ActivityManager::new();
         let mut focus = FocusEngine::load(&cfg);
@@ -167,6 +248,7 @@ impl App {
         }
 
         let tb_state = TaskbarState::new(&cfg.taskbar);
+        let ai_bridge = AiBridgeState::new(cfg.ai_bridge.max_audit_entries, cfg.ai_bridge.max_events);
 
         let mut app = Box::new(Self {
             cfg,
@@ -209,6 +291,13 @@ impl App {
             vol_popup_until: None,
             last_frame_time: Instant::now(),
             dirty_render: true,
+            was_expanded: false,
+            hub_anim_cancellations: 0,
+            ignore_next_cr: false,
+            capture_overlay_active: false,
+            capture_suppress_until: None,
+            capture_watchdog_tripped: false,
+            diag_flags: diag,
             tb_window: None,
             tb_device: None,
             tb_glass_engine: None,
@@ -232,7 +321,13 @@ impl App {
                 h: 52.0,
                 radius: 22.0,
             },
+            ai_bridge,
+            pipe_srv: None,
         });
+
+        #[cfg(not(test))]
+        app.sync_bridge_pipe_lifecycle();
+        app.sync_bridge_ui_view();
 
         let raw_ptr: *mut Self = &mut *app;
         app.window.set_handler(raw_ptr as *mut dyn WindowHandler);
@@ -243,6 +338,7 @@ impl App {
         }
 
         app.sync_taskbar_lifecycle();
+        app.sync_screenshot_visibility_affinity();
         app.update_foreground_visibility();
         app.render_once();
         app.render_taskbar();
@@ -301,6 +397,13 @@ impl App {
         }
 
         let mut still_anim = self.anim.step(dt, &self.cfg);
+        if self
+            .activity
+            .hub
+            .tick_nav_state_machine(self.anim.tool_morph.value, self.anim.tool_morph.is_settled())
+        {
+            still_anim = true;
+        }
         if self.activity.dismissing_notification.is_some() && self.anim.notif_dismiss_t.value <= 0.02 {
             self.activity.finalize_notification_contraction();
             self.anim.notif_dismiss_t.snap(0.0);
@@ -401,11 +504,13 @@ impl App {
         if let Some(ref mut g) = self.glass_engine {
             g.release_backdrop_caches();
         }
-        if let Ok(new_dev) = RenderDevice::new(
+        let origin_hint = Some((self.monitor.rect.left + 16, self.monitor.rect.top + 16));
+        if let Ok(new_dev) = RenderDevice::new_for_origin(
             self.window.hwnd,
             self.window.width_px,
             self.window.height_px,
             self.window.dpi,
+            origin_hint,
         ) {
             self.glass_engine = LiquidGlassEngine::new(&new_dev.d3d_device, self.monitor.index).ok();
             if let Ok(new_painter) = Painter::new(&new_dev, &self.cfg) {
@@ -441,6 +546,16 @@ impl App {
             let peek_mode = self.cfg.auto_hide.enabled
                 && (matches!(self.anim.state, IslandState::Peek) || self.anim.peek_t.value > 0.55);
             self.window.update_hit_region(&main, drop_opt.as_ref(), peek_mode);
+            let edit_rects: Vec<(f32, f32, f32, f32)> = self
+                .hit_regions
+                .iter()
+                .filter(|r| matches!(r.action, HitAction::HubToolAction(_, 96..=99, _)))
+                .map(|r| (r.x, r.y, r.w, r.h))
+                .collect();
+            let ime_anchor = edit_rects
+                .first()
+                .map(|&(x, y, _, h)| (x + 10.0, y + h + 2.0));
+            self.window.sync_editable_regions_dip(&edit_rects, ime_anchor);
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let budget_ms = 1000.0 / (self.monitor.refresh_hz.max(60) as f64);
@@ -491,20 +606,231 @@ impl App {
         if target_state == IslandState::Hidden {
             self.anim.timer_complete_pulse.snap(0.0);
         }
+        if matches!(target_state, IslandState::Hidden | IslandState::Dormant | IslandState::Peek) {
+            if let Some(ref mut g) = self.glass_engine {
+                g.sampler.release_duplication();
+            }
+        }
         if !self.activity.expanded {
+            let collapsing_edge = self.was_expanded;
+            self.window.release_capture();
             self.window.set_typing_focus(false);
-            self.activity.hub.release_inactive_resources();
             self.activity.hub.focused_index = None;
             self.activity.nav_focus_idx = None;
-            self.anim.tool_morph.snap(0.0);
+            self.pressed_hit = None;
+            self.activity.pressed_action = None;
+            self.dragging_slider = None;
+            self.shelf_drag_candidate = None;
+            self.hub_drag_candidate = None;
+
+            if collapsing_edge {
+                if matches!(
+                    self.activity.hub.nav_state,
+                    crate::modules::hub::HubNavState::OpeningTool(_)
+                        | crate::modules::hub::HubNavState::ClosingTool
+                        | crate::modules::hub::HubNavState::RestoringHub
+                ) {
+                    self.hub_anim_cancellations = self.hub_anim_cancellations.saturating_add(1);
+                }
+                let reset_to_hub = self
+                    .activity
+                    .hub
+                    .handle_island_collapse(self.cfg.hub.tool_persistence);
+                if reset_to_hub {
+                    self.anim.tool_morph.snap(0.0);
+                    self.anim.tool_morph.set_target(0.0);
+                } else {
+                    self.anim.tool_morph.snap(1.0);
+                    self.anim.tool_morph.set_target(1.0);
+                }
+                if std::env::var_os("XFLOT_DIAG_HUB").is_some() {
+                    eprintln!("[HUB-DIAG collapse] {}", self.hub_runtime_diagnostics());
+                }
+            } else {
+                self.activity.hub.deactivate_transient_interactions();
+                self.activity.hub.release_inactive_resources();
+                if self.activity.hub.active_tool.is_some() {
+                    self.anim.tool_morph.snap(1.0);
+                    self.anim.tool_morph.set_target(1.0);
+                } else {
+                    self.anim.tool_morph.snap(0.0);
+                    self.anim.tool_morph.set_target(0.0);
+                }
+            }
+        } else if !self.was_expanded {
+            // Re-expanding from collapsed/compact state: enforce lockstep between active_tool
+            // and tool_morph so neither a 0%-morphed Hub grid nor a ghost tool can appear.
+            match self.activity.hub.active_tool {
+                Some(tool) => {
+                    if self.cfg.hub.tool_persistence == ProductivityToolPersistence::ReturnToHub {
+                        self.activity.hub.close_tool_immediate();
+                        self.anim.tool_morph.snap(0.0);
+                        self.anim.tool_morph.set_target(0.0);
+                    } else if matches!(
+                        self.activity.hub.nav_state,
+                        crate::modules::hub::HubNavState::OpeningTool(_)
+                    ) {
+                        self.anim.tool_morph.set_target(1.0);
+                    } else {
+                        self.activity.hub.nav_state =
+                            crate::modules::hub::HubNavState::ToolActive(tool);
+                        self.anim.tool_morph.snap(1.0);
+                        self.anim.tool_morph.set_target(1.0);
+                    }
+                    if self.activity.active_tab == ActivityKind::Productivity
+                        && self.activity.hub.wants_keyboard_typing()
+                    {
+                        self.window.set_typing_focus(true);
+                    }
+                }
+                None => {
+                    self.activity.hub.close_tool_immediate();
+                    self.anim.tool_morph.snap(0.0);
+                    self.anim.tool_morph.set_target(0.0);
+                }
+            }
+            if std::env::var_os("XFLOT_DIAG_HUB").is_some() {
+                eprintln!("[HUB-DIAG expand] {}", self.hub_runtime_diagnostics());
+            }
         }
+        self.was_expanded = self.activity.expanded;
         self.anim
             .set_target_state(target_state, expanded_w, expanded_h, &self.cfg, self.hovered);
-        self.window
-            .set_visible(target_state != IslandState::Hidden || self.anim.opacity.value > 0.02);
+        let suppressed = self.is_screenshot_suppressed() || self.diag_flags.transparent_overlay;
+        self.window.set_visible(
+            !suppressed && (target_state != IslandState::Hidden || self.anim.opacity.value > 0.02),
+        );
         self.sync_hover_timer();
         self.sync_notif_expire_timer();
         self.dirty_render = true;
+    }
+
+    pub fn island_visibility_state(&self) -> IslandVisibilityState {
+        let et = self.anim.expand_t.value;
+        if self.activity.gaming_hidden || self.activity.user_hidden || self.anim.opacity.value <= 0.02 {
+            IslandVisibilityState::Hidden
+        } else if self.activity.expanded {
+            if et >= 0.96 && self.anim.expand_t.is_settled() {
+                IslandVisibilityState::Expanded
+            } else {
+                IslandVisibilityState::Expanding
+            }
+        } else if et > 0.04 {
+            IslandVisibilityState::Collapsing
+        } else if self.anim.peek_t.value > 0.5 && !self.activity.hover_revealed {
+            IslandVisibilityState::Hidden
+        } else {
+            IslandVisibilityState::Compact
+        }
+    }
+
+    pub fn hub_runtime_diagnostics(&self) -> String {
+        let hub_cards = self
+            .hit_regions
+            .iter()
+            .filter(|r| matches!(r.action, HitAction::HubSelectTool(_)))
+            .count();
+        let tool_hits = self
+            .hit_regions
+            .iter()
+            .filter(|r| matches!(r.action, HitAction::HubBackToGrid | HitAction::HubToolAction(..)))
+            .count();
+        let picking = self
+            .activity
+            .hub
+            .color_picker
+            .as_ref()
+            .map(|c| c.picking)
+            .unwrap_or(false);
+        let cap_owner = unsafe {
+            let cap = windows::Win32::UI::Input::KeyboardAndMouse::GetCapture();
+            if cap == self.window.hwnd {
+                "IslandWindow"
+            } else if cap.0.is_null() {
+                "None"
+            } else {
+                "External"
+            }
+        };
+        format!(
+            "vis={} nav={} active_tool={:?} tx={} lock={} tm={:.2} expanded={} modals=[cp_picking={},customize={},notif={}] capture_owner={} hit_surfaces=[hub_cards={},tool_hits={}] cancels={}",
+            self.island_visibility_state().label(),
+            self.activity.hub.nav_state.label(),
+            self.activity.hub.active_tool,
+            self.activity.hub.transition_id,
+            self.activity.hub.interaction_locked,
+            self.anim.tool_morph.value,
+            self.activity.expanded,
+            picking,
+            self.activity.hub.customize_mode,
+            self.activity.notification.is_some(),
+            cap_owner,
+            hub_cards,
+            tool_hits,
+            self.hub_anim_cancellations,
+        )
+    }
+
+    fn sync_screenshot_visibility_affinity(&self) {
+        let exclude = !self.diag_flags.capture_exclusion_flags
+            && self.cfg.screenshot_visibility == ScreenshotVisibilityMode::HideIsland;
+        let _ = set_window_capture_visibility(self.window.hwnd, exclude);
+        if let Some(ref tb_w) = self.tb_window {
+            let _ = set_window_capture_visibility(tb_w.hwnd, exclude);
+        }
+    }
+
+    fn is_screenshot_suppressed(&self) -> bool {
+        self.diag_flags.transparent_overlay
+            || (self.capture_overlay_active
+                && self.cfg.screenshot_visibility == ScreenshotVisibilityMode::SmartCapture)
+    }
+
+    fn effective_island_topmost(&self) -> bool {
+        !self.diag_flags.always_on_top && self.cfg.always_on_top && !self.capture_overlay_active
+    }
+
+    fn effective_taskbar_topmost(&self) -> bool {
+        !self.diag_flags.always_on_top && !self.capture_overlay_active
+    }
+
+    fn set_capture_overlay_state(&mut self, active: bool) {
+        if self.capture_overlay_active == active {
+            return;
+        }
+        self.capture_overlay_active = active;
+        set_external_capture_paused(active);
+        if active {
+            if let Some(ref mut g) = self.glass_engine {
+                g.release_backdrop_caches();
+            }
+            if let Some(ref mut tg) = self.tb_glass_engine {
+                tg.release_backdrop_caches();
+            }
+            // Yield Z-order so Snipping Tool / clipping overlays always paint above without stealing focus
+            self.window.set_topmost(false);
+            if let Some(ref tw) = self.tb_window {
+                tw.set_topmost(false);
+            }
+            if self.cfg.screenshot_visibility == ScreenshotVisibilityMode::SmartCapture {
+                self.window.set_visible(false);
+                if let Some(ref tw) = self.tb_window {
+                    tw.set_visible(false);
+                }
+            }
+        } else {
+            self.window.set_topmost(self.effective_island_topmost());
+            if let Some(ref tw) = self.tb_window {
+                tw.set_topmost(self.effective_taskbar_topmost());
+                if self.cfg.taskbar.mode != TaskbarOperatingMode::Disabled {
+                    tw.set_visible(self.tb_target_reveal > 0.02 || self.tb_reveal_t > 0.02);
+                }
+            }
+            self.sync_layout_targets();
+        }
+        self.update_taskbar_visibility();
+        self.dirty_render = true;
+        self.tb_dirty = true;
     }
 
     fn push_smart_event(&mut self, ev: SmartActivityEvent) {
@@ -566,6 +892,28 @@ impl App {
     }
 
     fn update_foreground_visibility(&mut self) {
+        let overlay = is_foreground_capture_overlay();
+        if overlay {
+            if self.capture_overlay_active {
+                if let Some(until) = self.capture_suppress_until {
+                    if Instant::now() >= until {
+                        self.capture_watchdog_tripped = true;
+                        self.capture_suppress_until = None;
+                        self.set_capture_overlay_state(false);
+                    }
+                }
+            } else if !self.capture_watchdog_tripped {
+                self.capture_suppress_until = Some(Instant::now() + Duration::from_secs(30));
+                self.set_capture_overlay_state(true);
+            }
+        } else {
+            self.capture_watchdog_tripped = false;
+            self.capture_suppress_until = None;
+            if self.capture_overlay_active {
+                self.set_capture_overlay_state(false);
+            }
+        }
+
         let env = classify_foreground_env(self.monitor.hmonitor, self.cfg.auto_hide_fullscreen);
         self.activity.in_fullscreen_game = env == ForegroundEnv::ExclusiveFullscreenOrSecure;
         let (new_gaming, new_obscuring) = match env {
@@ -761,10 +1109,11 @@ impl App {
                 AppEvent::NotificationAccessUpdated(st) => {
                     self.activity.notif_access = st;
                     let am = self.active_media_info();
+                    let gdiag = self.current_glass_diagnostics();
                     if let Some(ref mut wnd) = self.settings_wnd {
                         if !wnd.is_closed() {
                             let snap = self.profiler.sample_system();
-                            wnd.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len());
+                            wnd.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
                         }
                     }
                 }
@@ -791,12 +1140,16 @@ impl App {
                         self.sync_layout_targets();
                     }
                 }
-                AppEvent::ConfigUpdated => {
-                    self.cfg = Config::load();
+                AppEvent::ConfigUpdated | AppEvent::ApplyConfig(_) => {
+                    let next_cfg = match ev {
+                        AppEvent::ApplyConfig(c) => *c,
+                        _ => Config::load(),
+                    };
+                    self.cfg = next_cfg;
                     self.window.sync_global_hotkey(self.cfg.hub.search_hotkey_enabled);
                     self.monitor = target_monitor(self.cfg.monitor_index);
                     self.window.reposition(&self.monitor, &self.cfg);
-                    self.window.set_topmost(self.cfg.always_on_top);
+                    self.window.set_topmost(self.effective_island_topmost());
                     let _ = self.device.resize(
                         self.window.width_px,
                         self.window.height_px,
@@ -823,19 +1176,6 @@ impl App {
                     } else {
                         self.sysmon.force_due();
                         self.tick_sysmon_adaptive();
-                    if self.cfg.taskbar.mode != TaskbarOperatingMode::Disabled && self.tb_reveal_t > 0.2 {
-                        self.tb_dirty = true;
-                    }
-                    let reminders = self.activity.hub.poll_reminders(&self.cfg.hub);
-                    for ev in reminders {
-                        self.push_smart_event(ev);
-                    }
-                    if self.activity.expanded
-                        && self.activity.active_tab == ActivityKind::Productivity
-                        && self.activity.hub.active_tool == Some(ToolId::WorldClock)
-                    {
-                        self.dirty_render = true;
-                    }
                     }
                     self.activity.file_tray.view_mode = self.cfg.file_shelf.view_mode;
                     if !self.cfg.modules.file_tray {
@@ -874,8 +1214,29 @@ impl App {
                     }
                     self.update_foreground_visibility();
                     self.sync_taskbar_lifecycle();
-                    self.tb_dirty = true;
+                    self.sync_screenshot_visibility_affinity();
+                    self.ai_bridge.audit.set_max_entries(self.cfg.ai_bridge.max_audit_entries);
+                    self.ai_bridge.events.set_max_events(self.cfg.ai_bridge.max_events);
+                    #[cfg(not(test))]
+                    self.sync_bridge_pipe_lifecycle();
+                    self.sync_bridge_ui_view();
                     self.sync_layout_targets();
+                    self.dirty_render = true;
+                    self.tb_dirty = true;
+                    self.render_once();
+                    if self.cfg.taskbar.mode != TaskbarOperatingMode::Disabled {
+                        self.render_taskbar();
+                    }
+                    let am = self.active_media_info();
+                    let gdiag = self.current_glass_diagnostics();
+                    let bsnap = self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge);
+                    if let Some(ref mut wnd) = self.settings_wnd {
+                        if !wnd.is_closed() {
+                            let snap = self.profiler.sample_system();
+                            wnd.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
+                            wnd.update_bridge(bsnap);
+                        }
+                    }
                 }
                 AppEvent::TranslatorResult(res) => {
                     if let Some(ref mut tr) = self.activity.hub.translator {
@@ -884,6 +1245,16 @@ impl App {
                         tr.status_msg = None;
                         self.dirty_render = true;
                     }
+                }
+                AppEvent::BridgeDispatch(req_slot) => {
+                    if let Some(req) = req_slot.lock().ok().and_then(|mut g| g.take()) {
+                        let resp = crate::bridge::dispatcher::dispatch_request(self, &req.request);
+                        let _ = req.reply.send(resp);
+                        self.sync_bridge_ui_view();
+                    }
+                }
+                AppEvent::BridgeUiCommand(act) => {
+                    self.handle_bridge_ui_command(act);
                 }
                 AppEvent::OpenSettings => self.open_settings(),
                 AppEvent::ToggleHidden => {
@@ -909,19 +1280,59 @@ impl App {
         }
     }
 
+    pub fn current_glass_diagnostics(&self) -> GlassDiagnostics {
+        let include_island = self.cfg.screenshot_visibility != ScreenshotVisibilityMode::HideIsland;
+        if let Some(ref ge) = self.glass_engine {
+            ge.diagnostics(
+                &self.device.adapter_name,
+                self.cfg.island_glass.preset,
+                self.cfg.background_style,
+                self.cfg.glass_quality,
+                include_island,
+            )
+        } else {
+            GlassDiagnostics {
+                render_mode: "Static Translucency (Fallback)".into(),
+                active_backend: "D3D11 + Direct2D (Fallback / Engine Disabled)".into(),
+                active_shader: "None (D2D Fallback)".into(),
+                active_material: self.cfg.island_glass.preset.label().into(),
+                backdrop_valid: false,
+                backdrop_source: "None".into(),
+                capture_status: "Disabled".into(),
+                refraction_status: "Bypassed".into(),
+                capture_resolution: (0, 0),
+                backdrop_crop_size: (0, 0),
+                last_capture_ms_ago: None,
+                capture_fps: 0.0,
+                shader_status: "Disabled".into(),
+                effective_params: "N/A".into(),
+                adapter_name: self.device.adapter_name.clone(),
+                composition_alpha_mode: "DXGI_ALPHA_MODE_PREMULTIPLIED (DComp)".into(),
+                texture_memory_kb: 0,
+                avg_frame_ms: 0.0,
+                fallback_active: true,
+                fallback_reason: "LiquidGlassEngine disabled by diagnostics or init error".into(),
+            }
+        }
+    }
+
     fn open_settings(&mut self) {
         let active_media = self.active_media_info();
+        let gdiag = self.current_glass_diagnostics();
+        let bsnap = self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge);
         if let Some(ref mut wnd) = self.settings_wnd {
             if !wnd.is_closed() {
                 let snap = self.profiler.sample_system();
-                wnd.update_perf(snap, &self.cfg, active_media, self.activity.notif_access.clone(), self.activity.notif_history.len());
+                wnd.update_perf(snap, &self.cfg, active_media, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
+                wnd.update_bridge(bsnap);
                 wnd.focus();
                 return;
             }
             self.settings_wnd = None;
         }
         let snap = self.profiler.sample_system();
-        if let Ok(wnd) = SettingsWindow::open(self.cfg.clone(), snap, self.bus.clone(), active_media, self.activity.notif_access.clone(), self.activity.notif_history.len()) {
+        if let Ok(mut wnd) = SettingsWindow::open(self.cfg.clone(), snap, self.bus.clone(), active_media, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag) {
+            wnd.update_bridge(bsnap);
             self.settings_wnd = Some(wnd);
         }
     }
@@ -1168,7 +1579,7 @@ impl App {
                 3 => self.activity.hub.clipboard_mut().clear_unpinned(self.cfg.hub.clipboard_persist),
                 4 => self.activity.hub.clipboard_mut().remove_entry(id, self.cfg.hub.clipboard_persist),
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::ClipboardSearch);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::ClipboardSearch);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1176,7 +1587,7 @@ impl App {
             ToolId::Notes => match cmd {
                 0 => {
                     self.activity.hub.notes_mut().create_note();
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::NoteBody);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
                     self.window.set_typing_focus(true);
                 }
                 1 => {
@@ -1185,14 +1596,30 @@ impl App {
                 2 => {
                     self.activity.hub.notes_mut().export_active();
                 }
+                3 => {
+                    if let Some(sel_id) = self.activity.hub.notes_mut().selected_id {
+                        self.activity.hub.notes_mut().delete_note(sel_id);
+                        self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
+                    }
+                }
                 10 => {
                     let nm = self.activity.hub.notes_mut();
                     nm.selected_id = Some(id);
                     nm.status_msg = None;
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
+                    self.window.set_typing_focus(true);
                 }
                 11 => self.activity.hub.notes_mut().toggle_pin(id),
+                12 => {
+                    self.activity.hub.notes_mut().delete_note(id);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
+                }
+                98 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NoteSearch);
+                    self.window.set_typing_focus(true);
+                }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::NoteBody);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1213,7 +1640,7 @@ impl App {
                 }
                 2 => self.activity.hub.launcher_mut().toggle_favorite(id),
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::LauncherSearch);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::LauncherSearch);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1229,11 +1656,15 @@ impl App {
                                 self.window.set_typing_focus(self.activity.hub.wants_keyboard_typing());
                             }
                             SearchHitAction::LaunchPath(p) => {
+                                self.window.set_typing_focus(false);
                                 launch_path(&p);
                             }
                             SearchHitAction::SelectNote(nid) => {
                                 self.activity.hub.open_tool(ToolId::Notes, None, &self.cfg.hub);
                                 self.activity.hub.notes_mut().selected_id = Some(nid);
+                                self.activity.hub.focus_text_target(ActiveTextTarget::NoteBody);
+                                self.anim.tool_morph.snap(1.0);
+                                self.anim.tool_morph.set_target(1.0);
                                 self.window.set_typing_focus(true);
                             }
                             SearchHitAction::ToggleTask(tid) => {
@@ -1246,21 +1677,40 @@ impl App {
                     }
                 }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::SearchQuery);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::SearchQuery);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
             },
             ToolId::Tasks => match cmd {
-                1 => self.activity.hub.tasks_mut().commit_draft(),
+                1 => {
+                    self.activity.hub.tasks_mut().commit_draft();
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TaskDraft);
+                }
                 2 => {
                     let tm = self.activity.hub.tasks_mut();
                     tm.draft_priority = tm.draft_priority.next();
                 }
                 3 => self.activity.hub.tasks_mut().toggle_complete(id),
                 4 => self.activity.hub.tasks_mut().delete_task(id),
+                5 => {
+                    if self.activity.hub.tasks_mut().start_edit_task(id) {
+                        self.activity.hub.focus_text_target(ActiveTextTarget::TaskEdit(id));
+                        self.window.set_typing_focus(true);
+                    }
+                }
+                6 => self.activity.hub.tasks_mut().cycle_task_priority(id),
+                7 => self.activity.hub.tasks_mut().cycle_draft_due(),
+                8 => {
+                    let _ = self.activity.hub.tasks_mut().commit_edit_task();
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TaskDraft);
+                }
+                96 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TaskEdit(id));
+                    self.window.set_typing_focus(true);
+                }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::TaskDraft);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TaskDraft);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1275,9 +1725,14 @@ impl App {
                     let tm = cal.draft_time.clone();
                     let title = std::mem::take(&mut cal.draft_title);
                     cal.add_event(y, m, d, &tm, &title);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::CalendarDraft);
+                }
+                98 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::CalendarTime);
+                    self.window.set_typing_focus(true);
                 }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::CalendarDraft);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::CalendarDraft);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1292,13 +1747,23 @@ impl App {
                     let copy_clip = self.activity.hub.screenshot_mut().copy_to_clipboard;
                     let stage = self.activity.hub.screenshot_mut().stage_to_shelf;
                     let hide = self.cfg.hub.screenshot_hide_island;
+                    set_external_capture_paused(true);
                     if hide {
                         self.window.set_visible(false);
+                        if let Some(ref tw) = self.tb_window {
+                            tw.set_visible(false);
+                        }
                         std::thread::sleep(Duration::from_millis(85));
                     }
                     let saved = capture_mode(mode, self.window.hwnd, copy_clip);
+                    set_external_capture_paused(false);
                     if hide {
-                        self.window.set_visible(true);
+                        if !self.is_screenshot_suppressed() {
+                            self.window.set_visible(true);
+                            if let Some(ref tw) = self.tb_window {
+                                tw.set_visible(self.tb_target_reveal > 0.02 || self.tb_reveal_t > 0.02);
+                            }
+                        }
                     }
                     let sc = self.activity.hub.screenshot_mut();
                     if let Some(ref path) = saved {
@@ -1350,7 +1815,7 @@ impl App {
                     let _ = self.activity.hub.calculator_mut().copy_result();
                 }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::CalcExpr);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::CalcExpr);
                     self.window.set_typing_focus(true);
                 }
                 100..=124 => {
@@ -1384,6 +1849,7 @@ impl App {
                     };
                     if !tok.is_empty() {
                         self.activity.hub.calculator_mut().push_token(tok);
+                        self.activity.hub.sync_editor_from_model();
                     }
                 }
                 _ => {}
@@ -1399,10 +1865,11 @@ impl App {
                         let wc = self.activity.hub.world_clock_mut();
                         wc.toggle_zone(&key);
                         wc.search_query.clear();
+                        self.activity.hub.sync_editor_from_model();
                     }
                 }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::ClockSearch);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::ClockSearch);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1424,7 +1891,7 @@ impl App {
                     let _ = self.activity.hub.translator_mut().copy_result();
                 }
                 99 => {
-                    self.activity.hub.text_focus = Some(ActiveTextTarget::TranslatorSource);
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TranslatorSource);
                     self.window.set_typing_focus(true);
                 }
                 _ => {}
@@ -1449,8 +1916,18 @@ impl App {
                     let cp = self.activity.hub.color_picker_mut();
                     if let Some(c) = cp.history.get(id as usize).copied() {
                         cp.preview_color = c;
+                        cp.sync_inputs_from_color();
                         let _ = cp.copy_format(0);
                     }
+                    self.activity.hub.sync_editor_from_model();
+                }
+                97 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::ColorRgb);
+                    self.window.set_typing_focus(true);
+                }
+                98 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::ColorHex);
+                    self.window.set_typing_focus(true);
                 }
                 _ => {}
             },
@@ -1462,6 +1939,18 @@ impl App {
                 }
                 2 => {
                     self.activity.notif_history.clear();
+                }
+                3 => {
+                    self.push_smart_event(SmartActivityEvent::simple(
+                        SysNotifyKind::AppToast,
+                        "custom_alert_test",
+                        "Custom Alert",
+                        "Notification center test alert",
+                    ));
+                }
+                99 => {
+                    self.activity.hub.focus_text_target(ActiveTextTarget::NotifSearch);
+                    self.window.set_typing_focus(true);
                 }
                 _ => {}
             },
@@ -1549,6 +2038,7 @@ impl App {
                             ActivityKind::FileTray => 3,
                             ActivityKind::Productivity => 4,
                             ActivityKind::Notifications => 5,
+                            ActivityKind::Agents => 6,
                             _ => 0,
                         };
                         let rect = crate::animation::portal::IndicatorRect {
@@ -1587,8 +2077,32 @@ impl App {
                             self.sysmon.suspend();
                         }
                         if k != ActivityKind::Productivity {
+                            self.window.release_capture();
+                            self.activity.hub.deactivate_transient_interactions();
+                            self.activity.hub.release_inactive_resources();
                             self.window.set_typing_focus(false);
+                            if matches!(
+                                self.activity.hub.nav_state,
+                                crate::modules::hub::HubNavState::OpeningTool(_)
+                                    | crate::modules::hub::HubNavState::ClosingTool
+                                    | crate::modules::hub::HubNavState::RestoringHub
+                            ) {
+                                self.hub_anim_cancellations =
+                                    self.hub_anim_cancellations.saturating_add(1);
+                            }
+                            if let Some(tool) = self.activity.hub.active_tool {
+                                self.activity.hub.nav_state =
+                                    crate::modules::hub::HubNavState::ToolActive(tool);
+                                self.anim.tool_morph.snap(1.0);
+                                self.anim.tool_morph.set_target(1.0);
+                            } else {
+                                self.activity.hub.close_tool_immediate();
+                                self.anim.tool_morph.snap(0.0);
+                                self.anim.tool_morph.set_target(0.0);
+                            }
                         }
+                        self.pressed_hit = None;
+                        self.hub_drag_candidate = None;
                         self.sync_layout_targets();
                     }
                     HitAction::MediaPlayPause => {
@@ -1701,10 +2215,11 @@ impl App {
                             self.activity.sysmon.clear_live();
                         }
                         let am = self.active_media_info();
+                        let gdiag = self.current_glass_diagnostics();
                         if let Some(ref mut wnd) = self.settings_wnd {
                             if !wnd.is_closed() {
                                 let snap = self.profiler.sample_system();
-                                wnd.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len());
+                                wnd.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
                             }
                         }
                         self.sync_layout_targets();
@@ -1933,7 +2448,15 @@ impl App {
                         self.sync_layout_targets();
                     }
                     HitAction::HubSelectTool(tool) => {
+                        if self.diag_flags.screenshot_module && tool == ToolId::Screenshot {
+                            self.dirty_render = true;
+                            return;
+                        }
                         let origin = (hit.x, hit.y, hit.w, hit.h);
+                        self.pressed_hit = None;
+                        self.hub_drag_candidate = None;
+                        self.activity.pressed_action = None;
+                        self.activity.hovered_action = None;
                         self.activity.hub.open_tool(tool, Some(origin), &self.cfg.hub);
                         self.anim.tool_morph.snap(0.0);
                         self.anim.tool_morph.set_target(1.0);
@@ -1941,9 +2464,13 @@ impl App {
                         self.sync_layout_targets();
                     }
                     HitAction::HubBackToGrid => {
+                        self.pressed_hit = None;
+                        self.hub_drag_candidate = None;
+                        self.activity.pressed_action = None;
+                        self.activity.hovered_action = None;
                         self.activity.hub.close_tool();
                         self.anim.tool_morph.set_target(0.0);
-                        self.window.set_typing_focus(false);
+                        self.window.set_typing_focus_with_restore(false, true);
                         self.sync_layout_targets();
                     }
                     HitAction::HubToggleLayout => {
@@ -1976,6 +2503,44 @@ impl App {
                     HitAction::HubToolAction(tool, cmd, id) => {
                         self.execute_hub_tool_action(tool, cmd, id);
                     }
+                    HitAction::AgentToggleSubView(show_widgets) => {
+                        self.ai_bridge.sessions.subview_widgets = show_widgets;
+                        self.sync_bridge_ui_view();
+                        self.dirty_render = true;
+                    }
+                    HitAction::AgentApprove(ui_id) => {
+                        if let Some(sess) = self.ai_bridge.sessions.resolve_approval(ui_id, true) {
+                            let payload = serde_json::json!({
+                                "session_id": sess.session_id,
+                                "client_id": sess.client_id,
+                                "decision": "approved",
+                            });
+                            self.ai_bridge.events.emit(BridgeEventKind::AgentActivityChanged, "approval_decision", payload);
+                            self.sync_bridge_ui_view();
+                            self.sync_layout_targets();
+                        }
+                    }
+                    HitAction::AgentReject(ui_id) => {
+                        if let Some(sess) = self.ai_bridge.sessions.resolve_approval(ui_id, false) {
+                            let payload = serde_json::json!({
+                                "session_id": sess.session_id,
+                                "client_id": sess.client_id,
+                                "decision": "rejected",
+                            });
+                            self.ai_bridge.events.emit(BridgeEventKind::AgentActivityChanged, "approval_decision", payload);
+                            self.sync_bridge_ui_view();
+                            self.sync_layout_targets();
+                        }
+                    }
+                    HitAction::AgentDismiss(ui_id) => {
+                        if self.ai_bridge.sessions.dismiss_by_ui_id(ui_id) {
+                            self.sync_bridge_ui_view();
+                            self.sync_layout_targets();
+                        }
+                    }
+                    HitAction::WidgetAction(ui_id, act_idx) => {
+                        self.execute_widget_action(ui_id, act_idx);
+                    }
                     HitAction::NotificationDismiss
                     | HitAction::NotificationOpen
                     | HitAction::NotificationTogglePrivacy
@@ -1994,6 +2559,7 @@ impl App {
             }
             // Clicking outside controls inside expanded or header collapses it
             self.activity.expanded = false;
+            self.window.set_typing_focus_with_restore(false, true);
             self.sync_layout_targets();
             return;
         }
@@ -2027,6 +2593,233 @@ impl App {
                 }
             }
             ClickBehavior::OpenSettings => self.open_settings(),
+        }
+    }
+
+    fn handle_key_input(&mut self, vk: u32, shift: bool, ctrl: bool, _alt: bool) {
+        use crate::modules::hub::ActiveTextTarget;
+        self.ignore_next_cr = false;
+
+        // Space / Enter locks live ColorPicker pick when screen sampling is active
+        if (vk == 0x20 || vk == 0x0D)
+            && self.activity.expanded
+            && self.activity.active_tab == ActivityKind::Productivity
+            && self.activity.hub.active_tool == Some(ToolId::ColorPicker)
+        {
+            if let Some(ref mut cp) = self.activity.hub.color_picker {
+                if cp.picking {
+                    cp.sample_cursor_pixel();
+                    cp.commit_current_pick();
+                    self.dirty_render = true;
+                    if vk == 0x0D {
+                        self.ignore_next_cr = true;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Escape (0x1B) cancels task edit first, otherwise closes active Hub tool, else collapses island
+        if vk == 0x1B && self.activity.expanded {
+            if self.activity.active_tab == ActivityKind::Productivity {
+                if matches!(self.activity.hub.text_focus, Some(ActiveTextTarget::TaskEdit(_))) {
+                    self.activity.hub.tasks_mut().cancel_edit_task();
+                    self.activity.hub.focus_text_target(ActiveTextTarget::TaskDraft);
+                    self.dirty_render = true;
+                    return;
+                }
+                if self.activity.hub.active_tool.is_some() {
+                    self.pressed_hit = None;
+                    self.hub_drag_candidate = None;
+                    self.activity.pressed_action = None;
+                    self.activity.hovered_action = None;
+                    self.activity.hub.close_tool();
+                    self.anim.tool_morph.set_target(0.0);
+                    self.window.set_typing_focus_with_restore(false, true);
+                    self.sync_layout_targets();
+                    return;
+                }
+            }
+            self.pressed_hit = None;
+            self.hub_drag_candidate = None;
+            self.activity.expanded = false;
+            self.window.set_typing_focus_with_restore(false, true);
+            self.sync_layout_targets();
+            return;
+        }
+
+        // Route editing & navigation keys (Backspace, Delete, Arrows, Home/End, Ctrl+A/C/V/X/Z/Y)
+        // when typing inside any Productivity Hub input target.
+        let can_route_edit = self.activity.expanded
+            && self.activity.active_tab == ActivityKind::Productivity
+            && self.activity.hub.active_tool.is_some()
+            && self.activity.hub.text_focus.is_some();
+
+        if can_route_edit {
+            if vk == 0x0D {
+                match self.activity.hub.text_focus {
+                    Some(ActiveTextTarget::SearchQuery) => {
+                        self.ignore_next_cr = true;
+                        self.execute_hub_tool_action(ToolId::Search, 1, 0);
+                        return;
+                    }
+                    Some(
+                        ActiveTextTarget::TaskDraft
+                        | ActiveTextTarget::TaskEdit(_)
+                        | ActiveTextTarget::TaskDue
+                        | ActiveTextTarget::CalendarDraft
+                        | ActiveTextTarget::CalendarTime
+                        | ActiveTextTarget::TranslatorSource
+                        | ActiveTextTarget::CalcExpr
+                        | ActiveTextTarget::ColorHex
+                        | ActiveTextTarget::ColorRgb,
+                    ) => {
+                        self.ignore_next_cr = true;
+                        let _ = self
+                            .activity
+                            .hub
+                            .handle_char_input('\r', &self.cfg.hub, &self.bus);
+                        self.dirty_render = true;
+                        return;
+                    }
+                    Some(ActiveTextTarget::NoteBody) => {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(
+                vk,
+                0x08 | 0x2E | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28
+            ) || (ctrl && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A))
+            {
+                if self
+                    .activity
+                    .hub
+                    .handle_key_command(vk, shift, ctrl, &self.cfg.hub)
+                {
+                    if self.activity.hub.active_tool == Some(ToolId::Search) {
+                        self.activity.hub.refresh_search(&self.cfg.hub);
+                    }
+                    self.dirty_render = true;
+                }
+                return;
+            }
+        }
+
+        // Enter (0x0D) / Space (0x20) in Productivity Hub grid activates focused card
+        if (vk == 0x0D || vk == 0x20)
+            && self.activity.expanded
+            && self.activity.active_tab == ActivityKind::Productivity
+            && self.activity.hub.active_tool.is_none()
+        {
+            let tools = if self.activity.hub.customize_mode {
+                self.cfg.hub.normalized_order()
+            } else {
+                self.cfg.hub.enabled_tools()
+            };
+            if let Some(tool) = self.activity.hub.focused_tool(&tools) {
+                self.activity.hub.open_tool(tool, None, &self.cfg.hub);
+                self.anim.tool_morph.snap(0.0);
+                self.anim.tool_morph.set_target(1.0);
+                self.window
+                    .set_typing_focus(self.activity.hub.wants_keyboard_typing());
+                self.sync_layout_targets();
+                return;
+            }
+        }
+        // Enter / Space on Preferences nav item opens Settings
+        if (vk == 0x0D || vk == 0x20)
+            && self.activity.expanded
+            && !self.activity.hub.wants_keyboard_typing()
+            && self.activity.nav_focus_idx == Some(7)
+        {
+            self.open_settings();
+            return;
+        }
+        if self.activity.expanded
+            && !self.activity.hub.wants_keyboard_typing()
+            && matches!(vk, 0x09 | 0x25 | 0x26 | 0x27 | 0x28)
+        {
+            let in_hub_grid = self.activity.active_tab == ActivityKind::Productivity
+                && self.activity.hub.active_tool.is_none();
+            let tools = if self.activity.hub.customize_mode {
+                self.cfg.hub.normalized_order()
+            } else {
+                self.cfg.hub.enabled_tools()
+            };
+            if in_hub_grid && vk == 0x28 && self.activity.hub.focused_index.is_none() {
+                if !tools.is_empty() {
+                    self.activity.hub.focused_index = Some(0);
+                    self.dirty_render = true;
+                }
+                return;
+            }
+            if in_hub_grid && self.activity.hub.focused_index.is_some() {
+                match vk {
+                    0x26 => {
+                        let cur = self.activity.hub.focused_index.unwrap_or(0);
+                        if cur < 4
+                            && self.cfg.hub.layout_mode == crate::core::config::HubLayoutMode::Grid
+                        {
+                            self.activity.hub.focused_index = None;
+                        } else {
+                            self.activity
+                                .hub
+                                .step_focus(0, -1, self.cfg.hub.layout_mode, tools.len());
+                        }
+                    }
+                    0x28 => self
+                        .activity
+                        .hub
+                        .step_focus(0, 1, self.cfg.hub.layout_mode, tools.len()),
+                    0x25 => self
+                        .activity
+                        .hub
+                        .step_focus(-1, 0, self.cfg.hub.layout_mode, tools.len()),
+                    0x27 | 0x09 => self
+                        .activity
+                        .hub
+                        .step_focus(1, 0, self.cfg.hub.layout_mode, tools.len()),
+                    _ => {}
+                }
+                self.dirty_render = true;
+                return;
+            }
+            let cur_slot = self.activity.nav_focus_idx.unwrap_or(match self.activity.active_tab {
+                ActivityKind::Media => 0,
+                ActivityKind::Timer => 1,
+                ActivityKind::SysMon => 2,
+                ActivityKind::FileTray => 3,
+                ActivityKind::Productivity => 4,
+                ActivityKind::Notifications => 5,
+                ActivityKind::Agents => 6,
+                _ => 0,
+            });
+            let next_slot = if vk == 0x25 {
+                (cur_slot + 7) % 8
+            } else {
+                (cur_slot + 1) % 8
+            };
+            self.activity.nav_focus_idx = Some(next_slot);
+            const TABS: [ActivityKind; 7] = [
+                ActivityKind::Media,
+                ActivityKind::Timer,
+                ActivityKind::SysMon,
+                ActivityKind::FileTray,
+                ActivityKind::Productivity,
+                ActivityKind::Notifications,
+                ActivityKind::Agents,
+            ];
+            if next_slot < TABS.len() {
+                self.activity.active_tab = TABS[next_slot];
+                if self.activity.active_tab != ActivityKind::Productivity {
+                    self.window.set_typing_focus_with_restore(false, true);
+                }
+                self.sync_layout_targets();
+            } else {
+                self.dirty_render = true;
+            }
         }
     }
 
@@ -2660,7 +3453,7 @@ impl App {
                 }
                 self.cfg.glass_quality = GlassQualityMode::Ultra;
                 self.cfg.taskbar.mode = TaskbarOperatingMode::Companion;
-                self.cfg.taskbar_glass.apply_preset(crate::core::config::GlassMaterialPreset::ClearGlass);
+                self.cfg.taskbar_glass.apply_preset(crate::core::config::GlassMaterialPreset::ClearLiquidGlass);
                 self.cfg.taskbar_glass.geometry_style = GeometryStyle::EdgeConnected;
                 self.activity.media.active = true;
                 self.activity.media.title = "Optical Dock".to_string();
@@ -2721,6 +3514,42 @@ impl App {
             }
         }
 
+        // Production Island parity over Checkerboard:
+        // (1) IncludeIsland WDA_NONE (refraction 1.0 vs 0.0 vs raw debug)
+        // (2) HideIsland direct unoccluded path (100% preview-to-production parity)
+        self.apply_demo_state("optical_glass");
+        if let Some(ref mut g) = self.glass_engine {
+            g.sampler.synthetic_fallback = true;
+            g.sampler.set_test_pattern(crate::render::liquid_glass::BackdropTestPattern::Checkerboard);
+        }
+        self.cfg.screenshot_visibility = ScreenshotVisibilityMode::IncludeIsland;
+        self.cfg.island_glass.apply_preset(crate::core::config::GlassMaterialPreset::ClearLiquidGlass);
+        self.cfg.island_glass.refraction_intensity = 1.0;
+        self.dirty_render = true;
+        self.render_once();
+        let _ = self.device.export_png("docs/screenshots/parity_island_include_wda_checkerboard.png");
+
+        self.cfg.screenshot_visibility = ScreenshotVisibilityMode::HideIsland;
+        self.dirty_render = true;
+        self.render_once();
+        let _ = self.device.export_png("docs/screenshots/parity_island_direct_checkerboard.png");
+
+        self.cfg.island_glass.refraction_intensity = 0.0;
+        self.dirty_render = true;
+        self.render_once();
+        let _ = self.device.export_png("docs/screenshots/parity_island_refr_0.png");
+
+        self.cfg.debug_show_raw_backdrop = true;
+        self.dirty_render = true;
+        self.render_once();
+        let _ = self.device.export_png("docs/screenshots/parity_island_raw_backdrop.png");
+        self.cfg.debug_show_raw_backdrop = false;
+        self.cfg.screenshot_visibility = ScreenshotVisibilityMode::IncludeIsland;
+        self.cfg.island_glass.apply_preset(crate::core::config::GlassMaterialPreset::ClearLiquidGlass);
+        if let Some(ref mut g) = self.glass_engine {
+            g.sampler.set_test_pattern(crate::render::liquid_glass::BackdropTestPattern::ColorfulWallpaper);
+        }
+
         // Export Liquid Glass Taskbar screenshots (Floating Dock & Edge Notch)
         self.apply_demo_state("taskbar_dock");
         self.render_taskbar();
@@ -2744,11 +3573,43 @@ impl App {
             let _ = std::fs::remove_file("docs/screenshots/export_errors.log");
         }
 
-        // Export Appearance Studio & Taskbar Settings UI screenshots
+        // Export Appearance Studio, Taskbar, Capture, Developer Diagnostics & Optical Acceptance screenshots
         self.open_settings();
         if let Some(ref sw) = self.settings_wnd {
             sw.select_studio_and_export("docs/screenshots/state_appearance_studio.png");
+            sw.export_optical_acceptance_variant(
+                crate::core::config::GlassMaterialPreset::ClearLiquidGlass,
+                crate::render::liquid_glass::BackdropTestPattern::Checkerboard,
+                1.0,
+                "docs/screenshots/optical_accept_checkerboard.png",
+            );
+            sw.export_optical_acceptance_variant(
+                crate::core::config::GlassMaterialPreset::ClearLiquidGlass,
+                crate::render::liquid_glass::BackdropTestPattern::SplitBlackWhite,
+                1.0,
+                "docs/screenshots/optical_accept_bw.png",
+            );
+            sw.export_optical_acceptance_variant(
+                crate::core::config::GlassMaterialPreset::ClearLiquidGlass,
+                crate::render::liquid_glass::BackdropTestPattern::ColorfulWallpaper,
+                0.50,
+                "docs/screenshots/optical_accept_50pct.png",
+            );
+            sw.export_optical_acceptance_variant(
+                crate::core::config::GlassMaterialPreset::CrystalGlass,
+                crate::render::liquid_glass::BackdropTestPattern::Checkerboard,
+                1.0,
+                "docs/screenshots/optical_accept_crystal.png",
+            );
+            sw.export_optical_acceptance_variant(
+                crate::core::config::GlassMaterialPreset::FrostedGlass,
+                crate::render::liquid_glass::BackdropTestPattern::StudioCalibration,
+                1.0,
+                "docs/screenshots/optical_accept_frosted.png",
+            );
             sw.select_taskbar_and_export("docs/screenshots/state_settings_taskbar.png");
+            sw.select_capture_and_export("docs/screenshots/state_settings_capture.png");
+            sw.select_diagnostics_and_export("docs/screenshots/state_settings_diagnostics.png");
         }
         self.settings_wnd = None;
         if let Some(ref mut g) = self.glass_engine {
@@ -2757,7 +3618,7 @@ impl App {
     }
 
     pub fn sync_taskbar_lifecycle(&mut self) {
-        if self.cfg.taskbar.mode == TaskbarOperatingMode::Disabled {
+        if self.diag_flags.custom_taskbar || self.cfg.taskbar.mode == TaskbarOperatingMode::Disabled {
             self.tb_shell.restore();
             self.tb_shell.sync_emergency_hotkey(self.window.hwnd, false);
             self.tb_state.flyout = TaskbarFlyoutKind::None;
@@ -2769,18 +3630,33 @@ impl App {
             return;
         }
 
-        self.tb_shell.sync_emergency_hotkey(self.window.hwnd, true);
+        self.tb_shell.sync_emergency_hotkey(self.window.hwnd, !self.diag_flags.global_hotkeys);
         if self.tb_window.is_none() {
             if let Ok(win) = TaskbarWindow::create(&self.monitor) {
-                if let Ok(dev) = RenderDevice::new(win.hwnd, win.width_px, win.height_px, win.dpi) {
+                let origin_hint = Some((self.monitor.rect.left + 16, self.monitor.rect.top + 16));
+                if let Ok(dev) = RenderDevice::new_for_origin(win.hwnd, win.width_px, win.height_px, win.dpi, origin_hint) {
                     if let Ok(painter) = TaskbarPainter::new(&dev) {
-                        self.tb_glass_engine = LiquidGlassEngine::new(&dev.d3d_device, self.monitor.index).ok();
+                        let mut tg = if self.diag_flags.liquid_glass_backdrop {
+                            None
+                        } else {
+                            LiquidGlassEngine::new(&dev.d3d_device, self.monitor.index).ok()
+                        };
+                        if let Some(ref mut g) = tg {
+                            if self.diag_flags.dxgi_duplication {
+                                g.sampler.synthetic_fallback = true;
+                            }
+                        }
+                        self.tb_glass_engine = tg;
                         self.tb_window = Some(win);
                         self.tb_device = Some(dev);
                         self.tb_painter = Some(painter);
                     }
                 }
             }
+        }
+        self.sync_screenshot_visibility_affinity();
+        if let Some(ref tb_w) = self.tb_window {
+            tb_w.set_topmost(self.effective_taskbar_topmost());
         }
         self.tb_state.refresh(&self.cfg.taskbar);
         let dock_hwnd = self.tb_window.as_ref().map(|w| w.hwnd);
@@ -2818,6 +3694,16 @@ impl App {
             self.tb_target_reveal = 0.0;
             return;
         }
+        if self.is_screenshot_suppressed() {
+            if (self.tb_target_reveal - 0.0).abs() > 0.01 {
+                self.tb_target_reveal = 0.0;
+                self.tb_dirty = true;
+            }
+            if let Some(ref w) = self.tb_window {
+                w.set_visible(false);
+            }
+            return;
+        }
         let flyout_open = self.tb_state.flyout != TaskbarFlyoutKind::None;
         let in_fs = self.activity.in_fullscreen_game && self.cfg.taskbar.auto_hide_fullscreen;
         let desired = match self.cfg.taskbar.visibility {
@@ -2839,6 +3725,9 @@ impl App {
                 }
             }
         };
+        if let Some(ref w) = self.tb_window {
+            w.set_visible(desired || self.tb_reveal_t > 0.02);
+        }
         let next = if desired { 1.0 } else { 0.0 };
         if (self.tb_target_reveal - next).abs() > 0.01 {
             self.tb_target_reveal = next;
@@ -3334,6 +4223,8 @@ impl WindowHandler for App {
                 self.pressed_hit = None;
                 self.dragging_slider = None;
                 self.shelf_drag_candidate = None;
+                self.hub_drag_candidate = None;
+                self.activity.hub.dragging_tool = None;
                 self.anim.seek_hover.set_target(0.0);
                 self.anim.seek_popup.set_target(0.0);
                 self.anim.vol_hover.set_target(0.0);
@@ -3351,6 +4242,24 @@ impl WindowHandler for App {
                     self.mouse_left_at = Some(Instant::now());
                     self.sync_hover_timer();
                 }
+            }
+            WindowMsg::CaptureCanceled => {
+                self.window.release_capture();
+                self.activity.pressed_action = None;
+                self.pressed_hit = None;
+                self.dragging_slider = None;
+                self.shelf_drag_candidate = None;
+                self.hub_drag_candidate = None;
+                if matches!(
+                    self.activity.hub.nav_state,
+                    crate::modules::hub::HubNavState::OpeningTool(_)
+                        | crate::modules::hub::HubNavState::ClosingTool
+                        | crate::modules::hub::HubNavState::RestoringHub
+                ) {
+                    self.hub_anim_cancellations = self.hub_anim_cancellations.saturating_add(1);
+                }
+                self.activity.hub.deactivate_transient_interactions();
+                self.dirty_render = true;
             }
             WindowMsg::LeftDown(px, py) => self.handle_left_down(px, py),
             WindowMsg::LeftClick(px, py) => self.handle_left_click(px, py),
@@ -3529,6 +4438,7 @@ impl WindowHandler for App {
                         se.on_clipboard_updated(&self.cfg.smart);
                     }
                 }
+                self.update_foreground_visibility();
             }
             WindowMsg::HotKey(hk_id) => {
                 if hk_id == HOTKEY_RESTORE_TASKBAR_ID {
@@ -3551,157 +4461,49 @@ impl WindowHandler for App {
                 self.window.set_typing_focus(true);
                 self.sync_layout_targets();
             }
-            WindowMsg::KeyDown(vk) => {
-                // Backspace (0x08) routes to active Productivity Hub text field when typing
-                if vk == 0x08
-                    && self.activity.expanded
-                    && self.activity.active_tab == ActivityKind::Productivity
-                {
-                    if self.activity.hub.handle_backspace() {
-                        if self.activity.hub.active_tool == Some(ToolId::Search) {
-                            self.activity.hub.refresh_search(&self.cfg.hub);
-                        }
-                        self.dirty_render = true;
-                    }
+            WindowMsg::KeyDown(vk) => self.handle_key_input(vk, false, false, false),
+            WindowMsg::KeyDownMod { vk, shift, ctrl, alt } => self.handle_key_input(vk, shift, ctrl, alt),
+            WindowMsg::FocusGained => {
+                self.window.set_keyboard_focus_state(true);
+                self.dirty_render = true;
+            }
+            WindowMsg::FocusLost => {
+                if self.window.is_in_focus_transition() {
                     return;
                 }
-                // Space / Enter locks live ColorPicker pick when picking
-                if (vk == 0x20 || vk == 0x0D)
-                    && self.activity.expanded
-                    && self.activity.active_tab == ActivityKind::Productivity
-                    && self.activity.hub.active_tool == Some(ToolId::ColorPicker)
-                {
-                    if let Some(ref mut cp) = self.activity.hub.color_picker {
-                        if cp.picking {
-                            cp.sample_cursor_pixel();
-                            cp.commit_current_pick();
-                            self.dirty_render = true;
-                            return;
-                        }
+                self.window.set_keyboard_focus_state(false);
+                self.window.set_ime_composing_state(false);
+                self.activity.hub.clear_ime();
+                self.activity.hub.clear_text_focus();
+                self.window.set_typing_focus_with_restore(false, false);
+                self.dirty_render = true;
+            }
+            WindowMsg::ImeStart => {
+                self.window.set_ime_composing_state(true);
+                self.dirty_render = true;
+            }
+            WindowMsg::ImeComposition { comp, cursor, result } => {
+                self.window.set_ime_composing_state(!comp.is_empty());
+                if let Some(res) = result {
+                    if self.activity.expanded && self.activity.active_tab == ActivityKind::Productivity {
+                        let _ = self.activity.hub.commit_ime_result(&res, &self.cfg.hub);
                     }
+                } else if self.activity.expanded && self.activity.active_tab == ActivityKind::Productivity {
+                    let _ = self.activity.hub.set_ime_composition(comp, cursor);
                 }
-                // Enter (0x0D) in Search launches the top hit
-                if vk == 0x0D
-                    && self.activity.expanded
-                    && self.activity.active_tab == ActivityKind::Productivity
-                    && self.activity.hub.active_tool == Some(ToolId::Search)
-                {
-                    self.execute_hub_tool_action(ToolId::Search, 1, 0);
-                    return;
-                }
-                // Enter (0x0D) / Space (0x20) in Productivity Hub grid activates focused card
-                if (vk == 0x0D || vk == 0x20)
-                    && self.activity.expanded
-                    && self.activity.active_tab == ActivityKind::Productivity
-                    && self.activity.hub.active_tool.is_none()
-                {
-                    let tools = if self.activity.hub.customize_mode {
-                        self.cfg.hub.normalized_order()
-                    } else {
-                        self.cfg.hub.enabled_tools()
-                    };
-                    if let Some(tool) = self.activity.hub.focused_tool(&tools) {
-                        self.activity.hub.open_tool(tool, None, &self.cfg.hub);
-                        self.anim.tool_morph.snap(0.0);
-                        self.anim.tool_morph.set_target(1.0);
-                        self.window.set_typing_focus(self.activity.hub.wants_keyboard_typing());
-                        self.sync_layout_targets();
-                        return;
-                    }
-                }
-                // Enter / Space on Preferences nav item opens Settings
-                if (vk == 0x0D || vk == 0x20)
-                    && self.activity.expanded
-                    && !self.activity.hub.wants_keyboard_typing()
-                    && self.activity.nav_focus_idx == Some(6)
-                {
-                    self.open_settings();
-                    return;
-                }
-                // Escape (0x1B) closes active Hub tool first, otherwise collapses island
-                if vk == 0x1B && self.activity.expanded {
-                    if self.activity.active_tab == ActivityKind::Productivity
-                        && self.activity.hub.active_tool.is_some()
-                    {
-                        self.activity.hub.close_tool();
-                        self.anim.tool_morph.set_target(0.0);
-                        self.window.set_typing_focus(false);
-                        self.sync_layout_targets();
-                        return;
-                    }
-                    self.activity.expanded = false;
-                    self.window.set_typing_focus(false);
-                    self.sync_layout_targets();
-                } else if self.activity.expanded
-                    && !self.activity.hub.wants_keyboard_typing()
-                    && matches!(vk, 0x09 | 0x25 | 0x26 | 0x27 | 0x28)
-                {
-                    let in_hub_grid = self.activity.active_tab == ActivityKind::Productivity
-                        && self.activity.hub.active_tool.is_none();
-                    let tools = if self.activity.hub.customize_mode {
-                        self.cfg.hub.normalized_order()
-                    } else {
-                        self.cfg.hub.enabled_tools()
-                    };
-                    // Down arrow enters Hub card grid; Up arrow from top row returns focus to nav bar
-                    if in_hub_grid && vk == 0x28 && self.activity.hub.focused_index.is_none() {
-                        if !tools.is_empty() {
-                            self.activity.hub.focused_index = Some(0);
-                            self.dirty_render = true;
-                        }
-                        return;
-                    }
-                    if in_hub_grid && self.activity.hub.focused_index.is_some() {
-                        match vk {
-                            0x26 => {
-                                let cur = self.activity.hub.focused_index.unwrap_or(0);
-                                if cur < 4 && self.cfg.hub.layout_mode == crate::core::config::HubLayoutMode::Grid {
-                                    self.activity.hub.focused_index = None;
-                                } else {
-                                    self.activity.hub.step_focus(0, -1, self.cfg.hub.layout_mode, tools.len());
-                                }
-                            }
-                            0x28 => self.activity.hub.step_focus(0, 1, self.cfg.hub.layout_mode, tools.len()),
-                            0x25 => self.activity.hub.step_focus(-1, 0, self.cfg.hub.layout_mode, tools.len()),
-                            0x27 | 0x09 => self.activity.hub.step_focus(1, 0, self.cfg.hub.layout_mode, tools.len()),
-                            _ => {}
-                        }
-                        self.dirty_render = true;
-                        return;
-                    }
-                    // Navigate across all 7 navigation bar slots (Media..Notifications + Preferences)
-                    let cur_slot = self.activity.nav_focus_idx.unwrap_or(match self.activity.active_tab {
-                        ActivityKind::Media => 0,
-                        ActivityKind::Timer => 1,
-                        ActivityKind::SysMon => 2,
-                        ActivityKind::FileTray => 3,
-                        ActivityKind::Productivity => 4,
-                        ActivityKind::Notifications => 5,
-                        _ => 0,
-                    });
-                    let next_slot = if vk == 0x25 {
-                        (cur_slot + 6) % 7
-                    } else {
-                        (cur_slot + 1) % 7
-                    };
-                    self.activity.nav_focus_idx = Some(next_slot);
-                    const TABS: [ActivityKind; 6] = [
-                        ActivityKind::Media,
-                        ActivityKind::Timer,
-                        ActivityKind::SysMon,
-                        ActivityKind::FileTray,
-                        ActivityKind::Productivity,
-                        ActivityKind::Notifications,
-                    ];
-                    if next_slot < TABS.len() {
-                        self.activity.active_tab = TABS[next_slot];
-                        self.sync_layout_targets();
-                    } else {
-                        self.dirty_render = true;
-                    }
-                }
+                self.dirty_render = true;
+            }
+            WindowMsg::ImeEnd => {
+                self.window.set_ime_composing_state(false);
+                self.activity.hub.clear_ime();
+                self.dirty_render = true;
             }
             WindowMsg::CharInput(ch) => {
+                if (ch == '\r' || ch == '\n') && self.ignore_next_cr {
+                    self.ignore_next_cr = false;
+                    return;
+                }
+                self.ignore_next_cr = false;
                 if self.activity.expanded && self.activity.active_tab == ActivityKind::Productivity {
                     if self.activity.hub.handle_char_input(ch, &self.cfg.hub, &self.bus) {
                         self.dirty_render = true;
@@ -3711,13 +4513,15 @@ impl WindowHandler for App {
             WindowMsg::DisplayOrDpiChanged => {
                 self.monitor = target_monitor(self.cfg.monitor_index);
                 self.window.reposition(&self.monitor, &self.cfg);
+                self.window.set_topmost(self.effective_island_topmost());
                 let _ = self.device.resize(
                     self.window.width_px,
                     self.window.height_px,
                     self.window.dpi,
                 );
+                let tb_topmost = self.effective_taskbar_topmost();
                 if let Some(ref mut tb_w) = self.tb_window {
-                    tb_w.reposition(&self.monitor);
+                    tb_w.reposition_with_topmost(&self.monitor, tb_topmost);
                     if let Some(ref mut tb_d) = self.tb_device {
                         let _ = tb_d.resize(tb_w.width_px, tb_w.height_px, tb_w.dpi);
                     }
@@ -3736,13 +4540,15 @@ impl WindowHandler for App {
             WindowMsg::PowerResume => {
                 self.monitor = target_monitor(self.cfg.monitor_index);
                 self.window.reposition(&self.monitor, &self.cfg);
+                self.window.set_topmost(self.effective_island_topmost());
                 let _ = self.device.resize(
                     self.window.width_px,
                     self.window.height_px,
                     self.window.dpi,
                 );
+                let tb_topmost = self.effective_taskbar_topmost();
                 if let Some(ref mut tb_w) = self.tb_window {
-                    tb_w.reposition(&self.monitor);
+                    tb_w.reposition_with_topmost(&self.monitor, tb_topmost);
                     if let Some(ref mut tb_d) = self.tb_device {
                         let _ = tb_d.resize(tb_w.width_px, tb_w.height_px, tb_w.dpi);
                     }
@@ -3823,6 +4629,12 @@ impl WindowHandler for App {
                     }
                     }
                     self.update_foreground_visibility();
+                    if let Some(ref mut g) = self.glass_engine {
+                        g.sampler.release_if_idle(750);
+                    }
+                    if let Some(ref mut tg) = self.tb_glass_engine {
+                        tg.sampler.release_if_idle(750);
+                    }
                     if self.cfg.taskbar.mode != TaskbarOperatingMode::Disabled {
                         self.tb_state.refresh(&self.cfg.taskbar);
                         self.update_taskbar_visibility();
@@ -3886,14 +4698,31 @@ impl WindowHandler for App {
                     {
                         self.dirty_render = true;
                     }
+                    let sess_changed = self.ai_bridge.sessions.tick_maintenance(
+                        self.cfg.ai_bridge.stale_timeout_secs,
+                        self.cfg.ai_bridge.completed_dismiss_secs,
+                    );
+                    let w_changed = self.ai_bridge.widgets.expire_ttl();
+                    if sess_changed || w_changed {
+                        self.sync_bridge_ui_view();
+                        self.sync_layout_targets();
+                        self.dirty_render = true;
+                    } else if self.activity.expanded && self.activity.active_tab == ActivityKind::Agents {
+                        // Keep live elapsed counters fresh only while Agents tab is open
+                        self.sync_bridge_ui_view();
+                        self.dirty_render = true;
+                    }
                     let am = self.active_media_info();
+                    let gdiag = self.current_glass_diagnostics();
+                    let bsnap = self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge);
                     if let Some(ref mut sw) = self.settings_wnd {
                         if sw.is_closed() {
                             // Release all settings GPU/D2D resources when closed
                             self.settings_wnd = None;
                         } else {
                             let snap = self.profiler.sample_system();
-                            sw.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len());
+                            sw.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
+                            sw.update_bridge(bsnap);
                         }
                     }
                 } else if id == TIMER_NOTIF_EXPIRE_ID {
@@ -3928,9 +4757,21 @@ impl WindowHandler for App {
                         }
                     }
                     let inside = self.is_cursor_inside_island();
+                    let editing_hold = self.activity.expanded
+                        && (self.window.has_typing_focus()
+                            || self.activity.hub.text_focus.is_some()
+                            || self.window.is_ime_composing()
+                            || self.activity.hub.is_ime_composing()
+                            || self.activity.hub.has_text_selection()
+                            || self.activity.hub.customize_mode);
+                    if editing_hold {
+                        // Refresh blinking caret cadence cleanly without extra background timers
+                        self.dirty_render = true;
+                    }
                     let interacting = self.dragging_slider.is_some()
                         || self.activity.pressed_action.is_some()
                         || self.vol_popup_until.is_some()
+                        || editing_hold
                         || self.settings_wnd.as_ref().map(|s| !s.is_closed()).unwrap_or(false);
                     if inside || interacting {
                         self.mouse_left_at = None;
@@ -3968,6 +4809,599 @@ impl WindowHandler for App {
     }
 }
 
+/// Controlled component-isolation diagnostic runner (`--diag-screenshots`).
+/// Verifies Windows capture compatibility, display-affinity flags, Z-order/topmost behavior,
+/// and non-interfering hotkeys when individual subsystems are toggled independently.
+pub fn run_screenshot_diagnostic_suite() -> String {
+    use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_SNAPSHOT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
+    };
+
+    let cases: [(&str, DiagDisableFlags); 10] = [
+        ("baseline_all_enabled", DiagDisableFlags::default()),
+        ("disable_liquid_glass_backdrop", DiagDisableFlags { liquid_glass_backdrop: true, ..Default::default() }),
+        ("disable_dxgi_duplication", DiagDisableFlags { dxgi_duplication: true, ..Default::default() }),
+        ("disable_custom_taskbar", DiagDisableFlags { custom_taskbar: true, ..Default::default() }),
+        ("disable_global_hotkeys", DiagDisableFlags { global_hotkeys: true, ..Default::default() }),
+        ("disable_always_on_top", DiagDisableFlags { always_on_top: true, ..Default::default() }),
+        ("disable_screenshot_module", DiagDisableFlags { screenshot_module: true, ..Default::default() }),
+        ("disable_edge_peek", DiagDisableFlags { edge_peek: true, ..Default::default() }),
+        ("disable_capture_exclusion_flags", DiagDisableFlags { capture_exclusion_flags: true, ..Default::default() }),
+        ("disable_transparent_overlay", DiagDisableFlags { transparent_overlay: true, ..Default::default() }),
+    ];
+
+    let mut out = String::from("=== xflot Screenshot Component-Isolation Diagnostic ===\n");
+    for (name, flags) in cases {
+        match App::new_with_diag(Profiler::new(), flags) {
+            Ok(mut app) => {
+                app.dirty_render = true;
+                app.step_and_render();
+                unsafe {
+                    let mut aff_i = 999u32;
+                    let aff_ok = GetWindowDisplayAffinity(app.window.hwnd, &mut aff_i).is_ok();
+                    let tb_aff = app.tb_window.as_ref().map(|tw| {
+                        let mut a = 999u32;
+                        let _ = GetWindowDisplayAffinity(tw.hwnd, &mut a);
+                        a
+                    });
+                    let ex_i = GetWindowLongPtrW(app.window.hwnd, GWL_EXSTYLE) as u32;
+                    let topmost_i = (ex_i & WS_EX_TOPMOST.0) != 0;
+                    let mut rgn = RECT::default();
+                    let rgn_t = GetWindowRgnBox(app.window.hwnd, &mut rgn);
+                    // Verify PrintScreen (VK_SNAPSHOT) is NEVER hijacked by xflot
+                    let prt_free = RegisterHotKey(app.window.hwnd, 0x7711, HOT_KEY_MODIFIERS(0), VK_SNAPSHOT.0 as u32).is_ok();
+                    if prt_free {
+                        let _ = UnregisterHotKey(app.window.hwnd, 0x7711);
+                    }
+                    out.push_str(&format!(
+                        "{}: island_aff_ok={} island_aff={} tb_aff={:?} topmost={} rgn_type={:?} vk_snapshot_free={}\n",
+                        name, aff_ok, aff_i, tb_aff, topmost_i, rgn_t, prt_free
+                    ));
+                    if name == "baseline_all_enabled" {
+                        app.activity.media.active = true;
+                        app.dirty_render = true;
+                        app.step_and_render();
+                        let gd = app.current_glass_diagnostics();
+                        out.push_str(&format!(
+                            "live_glass_telemetry: backend={:?} adapter={:?} capture={:?} refraction={:?} res={}x{} fallback={} reason={:?}\n",
+                            gd.active_backend,
+                            gd.adapter_name,
+                            gd.capture_status,
+                            gd.refraction_status,
+                            gd.capture_resolution.0,
+                            gd.capture_resolution.1,
+                            gd.fallback_active,
+                            gd.fallback_reason,
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                out.push_str(&format!("{}: INIT_ERR {:?}\n", name, e));
+            }
+        }
+    }
+    out
+}
+
+impl App {
+    #[allow(dead_code)]
+    fn sync_bridge_pipe_lifecycle(&mut self) {
+        if self.cfg.ai_bridge.enabled {
+            if self.pipe_srv.is_none() {
+                self.pipe_srv = Some(NamedPipeServer::start(
+                    self.cfg.ai_bridge.pipe_name.clone(),
+                    self.bus.clone(),
+                ));
+                self.ai_bridge.pipe_active = true;
+            }
+        } else if self.pipe_srv.is_some() {
+            self.pipe_srv = None;
+            self.ai_bridge.pipe_active = false;
+        }
+    }
+
+    fn sync_bridge_ui_view(&mut self) {
+        self.activity.bridge_view.sessions = self.ai_bridge.sessions.sessions.clone();
+        self.activity.bridge_view.widgets = self.ai_bridge.widgets.widgets.clone();
+        self.activity.bridge_view.subview_widgets = self.ai_bridge.sessions.subview_widgets;
+        if let Some(ref mut sw) = self.settings_wnd {
+            if !sw.is_closed() {
+                sw.update_bridge(self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge));
+            }
+        }
+    }
+
+    fn handle_bridge_ui_command(&mut self, act: crate::core::events::BridgeUiAction) {
+        use crate::core::events::BridgeUiAction;
+        match act {
+            BridgeUiAction::ToggleEnabled => {
+                self.cfg.ai_bridge.enabled = !self.cfg.ai_bridge.enabled;
+                #[cfg(not(test))]
+                self.sync_bridge_pipe_lifecycle();
+                let _ = self.cfg.save();
+            }
+            BridgeUiAction::ToggleHttpEnabled => {
+                self.cfg.ai_bridge.http_enabled = !self.cfg.ai_bridge.http_enabled;
+                let _ = self.cfg.save();
+            }
+            BridgeUiAction::GrantWorkspace(cid) => {
+                self.ai_bridge.permissions.grant_workspace_defaults(&cid);
+            }
+            BridgeUiAction::TogglePermission(cid, perm) => {
+                let has = self
+                    .ai_bridge
+                    .permissions
+                    .list_clients()
+                    .into_iter()
+                    .find(|c| c.client_id == cid)
+                    .map(|c| c.permissions.contains(&perm))
+                    .unwrap_or(false);
+                if has {
+                    self.ai_bridge.permissions.revoke_permission(&cid, perm);
+                } else {
+                    self.ai_bridge.permissions.grant_permission(&cid, perm);
+                }
+            }
+            BridgeUiAction::ToggleDestructive(cid) => {
+                let allow = self
+                    .ai_bridge
+                    .permissions
+                    .list_clients()
+                    .into_iter()
+                    .find(|c| c.client_id == cid)
+                    .map(|c| c.allow_destructive)
+                    .unwrap_or(false);
+                self.ai_bridge.permissions.set_allow_destructive(&cid, !allow);
+            }
+            BridgeUiAction::RevokeClient(cid) => {
+                self.ai_bridge.permissions.revoke_client(&cid);
+                let _ = self.ai_bridge.sessions.disconnect_client(&cid);
+            }
+            BridgeUiAction::ResetClient(cid) => {
+                self.ai_bridge.permissions.reset_client(&cid);
+            }
+            BridgeUiAction::ResetAllPermissions => {
+                self.ai_bridge.permissions.reset_all();
+            }
+            BridgeUiAction::DisconnectSession(ui_id) => {
+                let _ = self.ai_bridge.sessions.dismiss_by_ui_id(ui_id);
+            }
+            BridgeUiAction::ToggleWidgetVisible(id) => {
+                let cur = self
+                    .ai_bridge
+                    .widgets
+                    .widgets
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.visible)
+                    .unwrap_or(false);
+                let _ = self.ai_bridge.widgets.set_visible(&id, !cur);
+            }
+            BridgeUiAction::DeleteWidget(id) => {
+                let _ = self.ai_bridge.widgets.delete_widget(&id);
+            }
+            BridgeUiAction::ClearAuditLog => {
+                self.ai_bridge.audit.clear();
+            }
+        }
+        self.sync_bridge_ui_view();
+        self.sync_layout_targets();
+        self.dirty_render = true;
+    }
+
+    fn execute_widget_action(&mut self, ui_id: u64, target_idx: u32) {
+        let Some(widget) = self
+            .ai_bridge
+            .widgets
+            .widgets
+            .iter()
+            .find(|w| w.ui_id == ui_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut counter = 0u32;
+        let found = find_widget_node_action(&widget.root, &widget.state, target_idx, &mut counter);
+        let Some((state_key_opt, action_opt)) = found else {
+            return;
+        };
+        if let Some(sk) = state_key_opt {
+            self.ai_bridge.widgets.toggle_state_key(ui_id, &sk);
+            self.ai_bridge.events.emit(
+                BridgeEventKind::WidgetChanged,
+                "widget_state_toggled",
+                serde_json::json!({ "widget_id": widget.id, "state_key": sk }),
+            );
+        }
+        if let Some(act) = action_opt {
+            match act {
+                ApprovedWidgetAction::OpenTab { tab } => {
+                    let kind = match tab.trim().to_ascii_lowercase().as_str() {
+                        "media" => ActivityKind::Media,
+                        "timer" | "focus" => ActivityKind::Timer,
+                        "sysmon" | "system" => ActivityKind::SysMon,
+                        "tray" | "file_tray" | "shelf" => ActivityKind::FileTray,
+                        "hub" | "productivity" => ActivityKind::Productivity,
+                        "alerts" | "notifications" => ActivityKind::Notifications,
+                        _ => ActivityKind::Agents,
+                    };
+                    self.activity.expanded = true;
+                    self.activity.active_tab = kind;
+                    self.sync_layout_targets();
+                }
+                ApprovedWidgetAction::OpenHubTool { tool } => {
+                    if let Some(tid) = crate::bridge::dispatcher::parse_tool_id(&tool) {
+                        self.activity.expanded = true;
+                        self.activity.active_tab = ActivityKind::Productivity;
+                        self.activity.hub.open_tool(tid, None, &self.cfg.hub);
+                        self.sync_layout_targets();
+                    }
+                }
+                ApprovedWidgetAction::FocusToggle => {
+                    self.focus.toggle(&self.cfg, &mut self.activity.timer);
+                    self.notify_focus_changed();
+                }
+                ApprovedWidgetAction::FocusPause => {
+                    self.focus.pause(&self.cfg, &mut self.activity.timer);
+                    self.notify_focus_changed();
+                }
+                ApprovedWidgetAction::FocusResume => {
+                    self.focus.resume(&self.cfg, &mut self.activity.timer);
+                    self.notify_focus_changed();
+                }
+                ApprovedWidgetAction::FocusReset => {
+                    self.focus.reset(&self.cfg, &mut self.activity.timer);
+                    self.notify_focus_changed();
+                }
+                ApprovedWidgetAction::MediaPlayPause => {
+                    if let Some(ref m) = self.media {
+                        m.play_pause_for(&self.activity.media.session_key);
+                    }
+                }
+                ApprovedWidgetAction::MediaNext => {
+                    if let Some(ref m) = self.media {
+                        m.next_for(&self.activity.media.session_key);
+                    }
+                }
+                ApprovedWidgetAction::MediaPrev => {
+                    if let Some(ref m) = self.media {
+                        m.prev_for(&self.activity.media.session_key);
+                    }
+                }
+                ApprovedWidgetAction::DismissNotification => {
+                    let _ = self.dismiss_active_notification();
+                }
+                ApprovedWidgetAction::ToggleWidgetState { key } => {
+                    self.ai_bridge.widgets.toggle_state_key(ui_id, &key);
+                }
+                ApprovedWidgetAction::EmitBridgeEvent { action_id } => {
+                    self.ai_bridge.events.emit(
+                        BridgeEventKind::WidgetActionTriggered,
+                        "widget_button_action",
+                        serde_json::json!({ "widget_id": widget.id, "action_id": action_id }),
+                    );
+                }
+            }
+        }
+        self.sync_bridge_ui_view();
+        self.dirty_render = true;
+    }
+}
+
+fn find_widget_node_action(
+    node: &WidgetNode,
+    state: &std::collections::BTreeMap<String, String>,
+    target_idx: u32,
+    counter: &mut u32,
+) -> Option<(Option<String>, Option<ApprovedWidgetAction>)> {
+    let vis = match node {
+        WidgetNode::Container { visible_if, .. }
+        | WidgetNode::Text { visible_if, .. }
+        | WidgetNode::Icon { visible_if, .. }
+        | WidgetNode::Metric { visible_if, .. }
+        | WidgetNode::Status { visible_if, .. }
+        | WidgetNode::Progress { visible_if, .. }
+        | WidgetNode::Timer { visible_if, .. }
+        | WidgetNode::Sparkline { visible_if, .. }
+        | WidgetNode::List { visible_if, .. }
+        | WidgetNode::Table { visible_if, .. }
+        | WidgetNode::Button { visible_if, .. }
+        | WidgetNode::Toggle { visible_if, .. } => eval_visibility(visible_if.as_ref(), state),
+    };
+    if !vis {
+        return None;
+    }
+    match node {
+        WidgetNode::Container { children, .. } => {
+            for ch in children {
+                if let Some(hit) = find_widget_node_action(ch, state, target_idx, counter) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        WidgetNode::Button { action, .. } => {
+            let idx = *counter;
+            *counter += 1;
+            if idx == target_idx {
+                Some((None, Some(action.clone())))
+            } else {
+                None
+            }
+        }
+        WidgetNode::Toggle { state_key, action, .. } => {
+            let idx = *counter;
+            *counter += 1;
+            if idx == target_idx {
+                Some((Some(state_key.clone()), action.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl BridgeHostContext for App {
+    fn cfg(&self) -> &Config {
+        &self.cfg
+    }
+    fn cfg_mut(&mut self) -> &mut Config {
+        &mut self.cfg
+    }
+    fn activity(&self) -> &ActivityManager {
+        &self.activity
+    }
+    fn activity_mut(&mut self) -> &mut ActivityManager {
+        &mut self.activity
+    }
+    fn focus(&self) -> &FocusEngine {
+        &self.focus
+    }
+    fn focus_mut(&mut self) -> &mut FocusEngine {
+        &mut self.focus
+    }
+    fn bridge(&self) -> &AiBridgeState {
+        &self.ai_bridge
+    }
+    fn bridge_mut(&mut self) -> &mut AiBridgeState {
+        &mut self.ai_bridge
+    }
+
+    fn notify_config_changed(&mut self, persist: bool) {
+        if persist {
+            let _ = self.cfg.save();
+        }
+        self.window.sync_global_hotkey(self.cfg.hub.search_hotkey_enabled);
+        self.monitor = target_monitor(self.cfg.monitor_index);
+        self.window.reposition(&self.monitor, &self.cfg);
+        self.window.set_topmost(self.effective_island_topmost());
+        let _ = self.device.resize(
+            self.window.width_px,
+            self.window.height_px,
+            self.window.dpi,
+        );
+        if let Ok(p) = Painter::new(&self.device, &self.cfg) {
+            self.painter = p;
+        }
+        self.focus.apply_config_durations(&self.cfg, &mut self.activity.timer);
+        self.anim.timer_progress.set_target(self.focus.progress_fraction());
+        #[cfg(not(test))]
+        self.sync_bridge_pipe_lifecycle();
+        self.sync_taskbar_lifecycle();
+        self.sync_screenshot_visibility_affinity();
+        self.update_foreground_visibility();
+        self.sync_bridge_ui_view();
+        self.sync_layout_targets();
+        self.dirty_render = true;
+        self.tb_dirty = true;
+    }
+
+    fn notify_appearance_changed(&mut self, persist: bool) {
+        self.notify_config_changed(persist);
+    }
+
+    fn notify_focus_changed(&mut self) {
+        self.sync_timer_visuals();
+        self.sync_layout_targets();
+        self.dirty_render = true;
+        if self.cfg.taskbar.mode != TaskbarOperatingMode::Disabled {
+            self.tb_dirty = true;
+        }
+    }
+
+    fn notify_ui_dirty(&mut self) {
+        self.sync_bridge_ui_view();
+        self.sync_layout_targets();
+        self.dirty_render = true;
+    }
+
+    fn push_notification_event(&mut self, ev: SmartActivityEvent) {
+        self.push_smart_event(ev);
+    }
+
+    fn cancel_notification_key(&mut self, coalesce_key: &str) -> bool {
+        let ok = self.activity.cancel_coalesced(coalesce_key, Instant::now());
+        if ok {
+            self.sync_layout_targets();
+            self.dirty_render = true;
+        }
+        ok
+    }
+
+    fn dismiss_active_notification(&mut self) -> bool {
+        let had = self.activity.notification.is_some();
+        if let Some(id) = self.activity.dismiss_active_notification(Instant::now()) {
+            if let Some(ref ne) = self.notif_engine {
+                ne.dismiss_notification(id);
+            }
+        }
+        if had {
+            self.start_notification_contraction();
+            self.sync_layout_targets();
+            self.dirty_render = true;
+        }
+        had
+    }
+
+    fn sample_system(&mut self, want_processes: bool) -> crate::activity::types::SysMonSample {
+        let sample = self.sysmon.collect_sample(&self.cfg, true, want_processes);
+        self.activity.sysmon.apply_sample(sample.clone());
+        sample
+    }
+
+    fn current_brightness_pct(&self) -> u8 {
+        self.tb_brightness_pct
+    }
+
+    fn set_current_brightness_pct(&mut self, pct: u8) {
+        self.tb_brightness_pct = pct.min(100);
+        self.tb_dirty = true;
+    }
+
+    fn media_get_sessions(&self) -> Vec<crate::modules::media::MediaSessionInfo> {
+        self.media
+            .as_ref()
+            .map(|m| m.get_sessions(Duration::from_millis(900)))
+            .unwrap_or_default()
+    }
+
+    fn media_select_session(&self, key: &str) -> Result<crate::modules::media::MediaSessionInfo, String> {
+        let Some(ref m) = self.media else {
+            return Err("Media controller is disabled or inactive".into());
+        };
+        m.select_session_by_key(key.to_string(), Duration::from_millis(900))
+    }
+
+    fn media_play(&self, key: Option<&str>) -> crate::modules::media::MediaCommandOutcome {
+        if let Some(ref m) = self.media {
+            m.play_confirmed(key.map(|s| s.to_string()), Duration::from_millis(1200))
+        } else {
+            crate::modules::media::MediaCommandOutcome {
+                ok: false,
+                supported: false,
+                session_key: None,
+                confirmed_status: "Disabled".into(),
+                is_playing: false,
+                position_ms: None,
+                error: Some("Media module is disabled".into()),
+            }
+        }
+    }
+
+    fn media_pause(&self, key: Option<&str>) -> crate::modules::media::MediaCommandOutcome {
+        if let Some(ref m) = self.media {
+            m.pause_confirmed(key.map(|s| s.to_string()), Duration::from_millis(1200))
+        } else {
+            self.media_play(key)
+        }
+    }
+
+    fn media_next(&self, key: Option<&str>) -> crate::modules::media::MediaCommandOutcome {
+        if let Some(ref m) = self.media {
+            m.next_confirmed(key.map(|s| s.to_string()), Duration::from_millis(1200))
+        } else {
+            self.media_play(key)
+        }
+    }
+
+    fn media_previous(&self, key: Option<&str>) -> crate::modules::media::MediaCommandOutcome {
+        if let Some(ref m) = self.media {
+            m.prev_confirmed(key.map(|s| s.to_string()), Duration::from_millis(1200))
+        } else {
+            self.media_play(key)
+        }
+    }
+
+    fn media_seek(&self, key: Option<&str>, pos_ms: u64) -> crate::modules::media::MediaCommandOutcome {
+        if let Some(ref m) = self.media {
+            m.seek_confirmed(key.map(|s| s.to_string()), pos_ms, Duration::from_millis(1200))
+        } else {
+            self.media_play(key)
+        }
+    }
+
+    fn stage_shelf_paths(&mut self, paths: &[String]) -> usize {
+        let sum = self.shelf.stage_paths(
+            paths,
+            ShelfSourceKind::OriginalRef,
+            &self.cfg.file_shelf,
+            &mut self.activity.file_tray,
+        );
+        self.sync_layout_targets();
+        self.dirty_render = true;
+        sum.added + sum.bumped
+    }
+
+    fn remove_shelf_item(&mut self, id: u64) -> bool {
+        let ok = self
+            .shelf
+            .remove_item(id, &self.cfg.file_shelf, &mut self.activity.file_tray);
+        if ok {
+            self.sync_layout_targets();
+            self.dirty_render = true;
+        }
+        ok
+    }
+
+    fn pin_shelf_item(&mut self, id: u64) -> bool {
+        let before = self
+            .activity
+            .file_tray
+            .items
+            .iter()
+            .any(|i| i.id == id);
+        if before {
+            self.shelf
+                .toggle_pin(id, &self.cfg.file_shelf, &mut self.activity.file_tray);
+            self.dirty_render = true;
+        }
+        before
+    }
+
+    fn clear_shelf(&mut self) {
+        self.shelf
+            .clear_shelf(&self.cfg.file_shelf, &mut self.activity.file_tray);
+        self.sync_layout_targets();
+        self.dirty_render = true;
+    }
+
+    fn taskbar_state(&mut self) -> &mut TaskbarState {
+        &mut self.tb_state
+    }
+
+    fn sync_taskbar(&mut self) {
+        self.tb_state.refresh(&self.cfg.taskbar);
+        self.tb_dirty = true;
+    }
+
+    fn translate_text(&mut self, text: &str, lang_code: Option<&str>) -> Result<serde_json::Value, String> {
+        use crate::modules::hub::translator::LangCode;
+        let online = self.cfg.hub.translator_online_allowed;
+        let tr = self.activity.hub.translator_mut();
+        tr.source_text = text.to_string();
+        if let Some(lc) = lang_code {
+            if let Some(found) = LangCode::all()
+                .into_iter()
+                .find(|l| l.code().eq_ignore_ascii_case(lc))
+            {
+                tr.target_lang = found;
+            }
+        }
+        tr.trigger_translate(online, &self.bus);
+        Ok(serde_json::json!({
+            "source": tr.source_text,
+            "target_lang": tr.target_lang.code(),
+            "translated": tr.translated_text,
+            "status": tr.status_msg,
+            "pending_online": tr.translating,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3990,14 +5424,14 @@ mod tests {
         }
         app.render_once();
 
-        // 1. Verify full-width 7-icon navigation bar evenly distributes Media..Preferences
+        // 1. Verify full-width 8-icon navigation bar evenly distributes Media..Preferences
         let nav_slots: Vec<HitRegion> = app
             .hit_regions
             .iter()
             .filter(|r| matches!(r.action, HitAction::TabSelect(_) | HitAction::OpenSettings))
             .cloned()
             .collect();
-        assert_eq!(nav_slots.len(), 7, "expected all 7 nav icons in top bar");
+        assert_eq!(nav_slots.len(), 8, "expected all 8 nav icons in top bar");
         let min_w = nav_slots.iter().map(|r| r.w).fold(f32::MAX, f32::min);
         let max_w = nav_slots.iter().map(|r| r.w).fold(0.0f32, f32::max);
         assert!(
@@ -4054,7 +5488,7 @@ mod tests {
             assert!(app.activity.expanded);
         }
 
-        // 3. Verify clicking top bar switches cleanly between all 6 content tabs
+        // 3. Verify clicking top bar switches cleanly between all 7 content tabs
         for kind in [
             ActivityKind::Media,
             ActivityKind::Timer,
@@ -4062,6 +5496,7 @@ mod tests {
             ActivityKind::FileTray,
             ActivityKind::Notifications,
             ActivityKind::Productivity,
+            ActivityKind::Agents,
         ] {
             app.render_once();
             let reg = app
@@ -4074,5 +5509,861 @@ mod tests {
             app.handle_left_click(reg.x + reg.w * 0.5, reg.y + reg.h * 0.5);
             assert_eq!(app.activity.active_tab, kind);
         }
+    }
+
+    #[test]
+    fn productivity_hub_all_tools_20_cycles_rapid_navigation_and_wm_input_e2e() {
+        use crate::modules::hub::HubNavState;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let Ok(mut app) = App::new(Profiler::new()) else {
+            return;
+        };
+        app.cfg.hub.disabled_tools.clear();
+        app.cfg.hub.layout_mode = crate::core::config::HubLayoutMode::Grid;
+        app.activity.expanded = true;
+        app.activity.active_tab = ActivityKind::Productivity;
+        app.sync_layout_targets();
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(8));
+            app.step_and_render();
+        }
+        let tools = app.cfg.hub.enabled_tools();
+        assert_eq!(tools.len(), 12);
+        let scale = app.window.dpi_scale();
+
+        // Test ALL 12 tools x 20 cycles: open -> interact -> immediate Back (even mid-open!) -> open next -> WM_CANCELMODE
+        for cycle in 0..24 {
+            let t = tools[cycle % tools.len()];
+            app.dirty_render = true;
+            app.step_and_render();
+            let card = app
+                .hit_regions
+                .iter()
+                .find(|r| r.action == HitAction::HubSelectTool(t))
+                .cloned()
+                .unwrap_or_else(|| panic!("cycle {cycle}: missing HubSelectTool({t:?})"));
+            let lp = LPARAM(
+                (((card.x + card.w * 0.5) * scale).round() as isize & 0xFFFF)
+                    | ((((card.y + card.h * 0.5) * scale).round() as isize & 0xFFFF) << 16),
+            );
+            unsafe {
+                let _ = SendMessageW(app.window.hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+                let _ = SendMessageW(app.window.hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
+                let _ = SendMessageW(app.window.hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+            }
+            assert_eq!(app.activity.hub.active_tool, Some(t));
+            assert_eq!(app.activity.hub.nav_state, HubNavState::OpeningTool(t));
+
+            // Test immediate 1-frame Back click (previously blocked by tm > 0.45!) as well as settled close
+            app.step_and_render();
+            if cycle % 3 == 0 {
+                let back = app
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == HitAction::HubBackToGrid)
+                    .cloned()
+                    .expect("Back button must be immediately interactive on frame 1");
+                let blp = LPARAM(
+                    (((back.x + 12.0) * scale).round() as isize & 0xFFFF)
+                        | ((((back.y + 12.0) * scale).round() as isize & 0xFFFF) << 16),
+                );
+                unsafe {
+                    let _ = SendMessageW(app.window.hwnd, WM_MOUSEMOVE, WPARAM(0), blp);
+                    let _ = SendMessageW(app.window.hwnd, WM_LBUTTONDOWN, WPARAM(1), blp);
+                    let _ = SendMessageW(app.window.hwnd, WM_LBUTTONUP, WPARAM(0), blp);
+                }
+            } else {
+                // Interact with the tool before closing
+                if t == ToolId::ColorPicker {
+                    app.execute_hub_tool_action(ToolId::ColorPicker, 1, 0);
+                    assert!(app.activity.hub.color_picker.as_ref().unwrap().picking);
+                } else if t == ToolId::Calculator {
+                    app.execute_hub_tool_action(ToolId::Calculator, 115, 0);
+                } else {
+                    app.on_window_msg(WindowMsg::CharInput('a'));
+                }
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    app.step_and_render();
+                }
+                if cycle % 2 == 1 {
+                    app.on_window_msg(WindowMsg::KeyDown(0x1B)); // Esc close
+                } else {
+                    let back = app
+                        .hit_regions
+                        .iter()
+                        .find(|r| r.action == HitAction::HubBackToGrid)
+                        .cloned()
+                        .expect("Back button missing after interaction");
+                    app.on_window_msg(WindowMsg::LeftDown(back.x + 10.0, back.y + 10.0));
+                    app.on_window_msg(WindowMsg::LeftClick(back.x + 10.0, back.y + 10.0));
+                }
+            }
+
+            assert_eq!(app.activity.hub.active_tool, None);
+            assert!(
+                matches!(app.activity.hub.nav_state, HubNavState::RestoringHub | HubNavState::HubReady),
+                "unexpected nav_state after close: {:?}",
+                app.activity.hub.nav_state
+            );
+            // Simulate capture loss mid-transition and verify state never locks
+            unsafe {
+                let _ = SendMessageW(app.window.hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+            app.step_and_render();
+            assert!(
+                app.hit_regions
+                    .iter()
+                    .filter(|r| matches!(r.action, HitAction::HubSelectTool(_)))
+                    .count()
+                    >= 12,
+                "all 12 Hub cards must remain clickable immediately after close on cycle {cycle}"
+            );
+        }
+
+        // Wait watchdog/settle and confirm HubReady + List layout also cycles cleanly
+        std::thread::sleep(Duration::from_millis(480));
+        app.step_and_render();
+        assert_eq!(app.activity.hub.nav_state, HubNavState::HubReady);
+
+        app.cfg.hub.layout_mode = crate::core::config::HubLayoutMode::List;
+        app.dirty_render = true;
+        app.step_and_render();
+        let list_card = app
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.action, HitAction::HubSelectTool(_)))
+            .cloned()
+            .expect("List layout card missing");
+        app.on_window_msg(WindowMsg::LeftDown(list_card.x + 10.0, list_card.y + 10.0));
+        app.on_window_msg(WindowMsg::LeftClick(list_card.x + 10.0, list_card.y + 10.0));
+        assert!(app.activity.hub.active_tool.is_some());
+        app.on_window_msg(WindowMsg::KeyDown(0x1B));
+        assert_eq!(app.activity.hub.active_tool, None);
+    }
+
+    #[test]
+    fn screenshot_component_isolation_matrix_and_capture_modes_e2e() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let report = run_screenshot_diagnostic_suite();
+        assert!(report.contains("baseline_all_enabled: island_aff_ok=true"));
+        assert!(report.contains("vk_snapshot_free=true"));
+        assert!(!report.contains("INIT_ERR"));
+
+        let Ok(mut app) = App::new(Profiler::new()) else {
+            return;
+        };
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity;
+            // Verify IncludeIsland vs HideIsland vs SmartCapture affinities on real HWND
+            for (mode, expected_aff) in [
+                (ScreenshotVisibilityMode::IncludeIsland, 0u32),
+                (ScreenshotVisibilityMode::HideIsland, 0x11u32),
+                (ScreenshotVisibilityMode::SmartCapture, 0u32),
+            ] {
+                app.cfg.screenshot_visibility = mode;
+                app.sync_screenshot_visibility_affinity();
+                let mut aff = 999u32;
+                assert!(GetWindowDisplayAffinity(app.window.hwnd, &mut aff).is_ok());
+                assert_eq!(aff, expected_aff, "wrong display affinity for {:?}", mode);
+            }
+
+            // Verify capture overlay pause/topmost yield & restore cleanly
+            app.cfg.always_on_top = true;
+            app.cfg.screenshot_visibility = ScreenshotVisibilityMode::SmartCapture;
+            app.sync_screenshot_visibility_affinity();
+            app.set_capture_overlay_state(true);
+            assert!(crate::render::liquid_glass::is_external_capture_paused());
+            assert!(!app.effective_island_topmost());
+            assert!(!app.effective_taskbar_topmost());
+            app.set_capture_overlay_state(false);
+            assert!(!crate::render::liquid_glass::is_external_capture_paused());
+            assert!(app.effective_island_topmost());
+            assert!(app.effective_taskbar_topmost());
+        }
+    }
+
+    fn assert_hub_input_invariant(app: &App, ctx: &str) {
+        let hub_cards = app
+            .hit_regions
+            .iter()
+            .filter(|r| matches!(r.action, HitAction::HubSelectTool(_)))
+            .count();
+        let tool_hits = app
+            .hit_regions
+            .iter()
+            .filter(|r| matches!(r.action, HitAction::HubBackToGrid | HitAction::HubToolAction(..)))
+            .count();
+        assert!(
+            !(hub_cards > 0 && tool_hits > 0),
+            "{ctx}: Hub cards ({hub_cards}) and active tool hits ({tool_hits}) must NEVER coexist: {}",
+            app.hub_runtime_diagnostics()
+        );
+        if app.activity.hub.active_tool.is_none() {
+            assert_eq!(
+                tool_hits, 0,
+                "{ctx}: hidden/closed tool must emit 0 hit regions: {}",
+                app.hub_runtime_diagnostics()
+            );
+        }
+        if !app.activity.expanded {
+            assert!(
+                !app.activity
+                    .hub
+                    .color_picker
+                    .as_ref()
+                    .map(|c| c.picking)
+                    .unwrap_or(false),
+                "{ctx}: collapsed ColorPicker must never keep screen sampling active"
+            );
+        }
+    }
+
+    #[test]
+    fn productivity_hub_collapse_reopen_repro_50_cycles_and_interruptions_e2e() {
+        use crate::modules::hub::HubNavState;
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let Ok(mut app) = App::new(Profiler::new()) else {
+            return;
+        };
+        app.cfg.hub.disabled_tools.clear();
+        app.cfg.hub.layout_mode = crate::core::config::HubLayoutMode::Grid;
+        app.cfg.auto_collapse_on_leave = true;
+        app.cfg.auto_hide.hide_delay_ms = 120;
+        app.activity.expanded = true;
+        app.activity.active_tab = ActivityKind::Productivity;
+        app.sync_layout_targets();
+        for _ in 0..40 {
+            app.anim.step(1.0 / 60.0, &app.cfg);
+        }
+        app.render_once();
+        assert_hub_input_invariant(&app, "init");
+
+        // 1. Exact reproduction scenario under Smart (ColorPicker idle vs active picking), ResumeLast, ReturnToHub
+        for policy in [
+            ProductivityToolPersistence::Smart,
+            ProductivityToolPersistence::ResumeLast,
+            ProductivityToolPersistence::ReturnToHub,
+        ] {
+            app.cfg.hub.tool_persistence = policy;
+            app.activity.hub.close_tool_immediate();
+            app.activity.expanded = true;
+            app.activity.active_tab = ActivityKind::Productivity;
+            app.sync_layout_targets();
+            app.render_once();
+
+            // Click ColorPicker card
+            let card = app
+                .hit_regions
+                .iter()
+                .find(|r| r.action == HitAction::HubSelectTool(ToolId::ColorPicker))
+                .cloned()
+                .expect("ColorPicker card missing");
+            app.handle_left_down(card.x + card.w * 0.5, card.y + card.h * 0.5);
+            app.handle_left_click(card.x + card.w * 0.5, card.y + card.h * 0.5);
+            assert_eq!(app.activity.hub.active_tool, Some(ToolId::ColorPicker));
+
+            // Activate screen color sampling too in Smart/ResumeLast
+            app.execute_hub_tool_action(ToolId::ColorPicker, 1, 0);
+            assert!(app.activity.hub.color_picker.as_ref().unwrap().picking);
+            for _ in 0..35 {
+                app.anim.step(1.0 / 60.0, &app.cfg);
+            }
+            app.render_once();
+            assert_hub_input_invariant(&app, "colorpicker_open");
+
+            // Simulate mouse leave + automatic collapse timer firing
+            app.on_window_msg(WindowMsg::MouseLeave);
+            app.mouse_left_at = Some(Instant::now() - Duration::from_millis(500));
+            app.activity.expanded = false;
+            app.sync_layout_targets();
+            for _ in 0..45 {
+                app.anim.step(1.0 / 60.0, &app.cfg);
+            }
+            app.render_once();
+            assert_hub_input_invariant(&app, "after_auto_collapse");
+
+            // Hover / reopen island
+            app.activity.expanded = true;
+            app.sync_layout_targets();
+            for _ in 0..40 {
+                app.anim.step(1.0 / 60.0, &app.cfg);
+            }
+            app.render_once();
+            assert_hub_input_invariant(&app, "after_reopen");
+
+            match policy {
+                ProductivityToolPersistence::Smart | ProductivityToolPersistence::ReturnToHub => {
+                    assert_eq!(app.activity.hub.active_tool, None, "policy={policy:?} must return to Hub cleanly");
+                    assert_eq!(app.activity.hub.nav_state, HubNavState::HubReady);
+                    let hub_cards = app
+                        .hit_regions
+                        .iter()
+                        .filter(|r| matches!(r.action, HitAction::HubSelectTool(_)))
+                        .count();
+                    assert_eq!(hub_cards, 12, "all 12 Hub cards must be clickable immediately after reopen");
+                    // Verify clicking Calculator works directly without clicking any invisible close button!
+                    let calc = app
+                        .hit_regions
+                        .iter()
+                        .find(|r| r.action == HitAction::HubSelectTool(ToolId::Calculator))
+                        .cloned()
+                        .unwrap();
+                    app.handle_left_down(calc.x + 12.0, calc.y + 12.0);
+                    app.handle_left_click(calc.x + 12.0, calc.y + 12.0);
+                    assert_eq!(app.activity.hub.active_tool, Some(ToolId::Calculator));
+                }
+                ProductivityToolPersistence::ResumeLast => {
+                    assert_eq!(app.activity.hub.active_tool, Some(ToolId::ColorPicker));
+                    assert_eq!(app.activity.hub.nav_state, HubNavState::ToolActive(ToolId::ColorPicker));
+                    assert!(
+                        (app.anim.tool_morph.value - 1.0).abs() < 0.05,
+                        "ResumeLast must keep tool_morph synced at 1.0 (no ghost hub grid!)"
+                    );
+                    let back = app
+                        .hit_regions
+                        .iter()
+                        .find(|r| r.action == HitAction::HubBackToGrid)
+                        .cloned()
+                        .expect("visible Back button must work in ResumeLast");
+                    app.handle_left_down(back.x + 8.0, back.y + 8.0);
+                    app.handle_left_click(back.x + 8.0, back.y + 8.0);
+                    app.render_once();
+                    assert_eq!(app.activity.hub.active_tool, None);
+                }
+            }
+        }
+
+        // 2. Smart Calculator session persistence across auto-collapse + reopen
+        app.cfg.hub.tool_persistence = ProductivityToolPersistence::Smart;
+        app.activity.hub.close_tool_immediate();
+        app.activity.expanded = true;
+        app.sync_layout_targets();
+        app.activity.hub.open_tool(ToolId::Calculator, None, &app.cfg.hub);
+        app.anim.tool_morph.snap(1.0);
+        app.execute_hub_tool_action(ToolId::Calculator, 115, 0); // "1"
+        app.execute_hub_tool_action(ToolId::Calculator, 123, 0); // "+"
+        app.execute_hub_tool_action(ToolId::Calculator, 116, 0); // "2"
+        app.execute_hub_tool_action(ToolId::Calculator, 124, 0); // "="
+        let calc_res_before = app.activity.hub.calculator.as_ref().unwrap().result.clone();
+        assert_eq!(calc_res_before, "3");
+        // Auto-collapse and reopen
+        app.activity.expanded = false;
+        app.sync_layout_targets();
+        app.activity.expanded = true;
+        app.sync_layout_targets();
+        app.render_once();
+        assert_eq!(app.activity.hub.active_tool, Some(ToolId::Calculator));
+        assert_eq!(app.activity.hub.calculator.as_ref().unwrap().result, "3");
+        assert_hub_input_invariant(&app, "smart_calc_resume");
+
+        // 3. 55 repeated open -> collapse -> reopen -> close cycles for BOTH ColorPicker and Calculator
+        for cycle in 0..55 {
+            for tool in [ToolId::ColorPicker, ToolId::Calculator] {
+                app.cfg.hub.tool_persistence = if cycle % 2 == 0 {
+                    ProductivityToolPersistence::Smart
+                } else {
+                    ProductivityToolPersistence::ResumeLast
+                };
+                app.activity.hub.close_tool_immediate();
+                app.anim.tool_morph.snap(0.0);
+                app.activity.expanded = true;
+                app.activity.active_tab = ActivityKind::Productivity;
+                app.sync_layout_targets();
+                for _ in 0..5 {
+                    app.anim.step(1.0 / 60.0, &app.cfg);
+                }
+                app.render_once();
+                let card = app
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == HitAction::HubSelectTool(tool))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("cycle {cycle} missing card {tool:?}"));
+                app.handle_left_down(card.x + card.w * 0.5, card.y + card.h * 0.5);
+                app.handle_left_click(card.x + card.w * 0.5, card.y + card.h * 0.5);
+                assert_eq!(app.activity.hub.active_tool, Some(tool));
+
+                // Mid-opening collapse interruption on odd cycles, settled collapse on even cycles
+                if cycle % 2 == 0 {
+                    for _ in 0..25 {
+                        app.anim.step(1.0 / 60.0, &app.cfg);
+                    }
+                }
+                if tool == ToolId::ColorPicker {
+                    app.execute_hub_tool_action(ToolId::ColorPicker, 1, 0);
+                }
+                app.on_window_msg(WindowMsg::MouseLeave);
+                app.activity.expanded = false;
+                app.sync_layout_targets();
+                app.anim.step(1.0 / 60.0, &app.cfg);
+                app.render_once();
+                assert_hub_input_invariant(&app, "55_cycle_collapsed");
+
+                // Rapid reopen before collapse settles
+                app.activity.expanded = true;
+                app.sync_layout_targets();
+                app.anim.step(1.0 / 60.0, &app.cfg);
+                app.render_once();
+                assert_hub_input_invariant(&app, "55_cycle_reopened");
+
+                if app.activity.hub.active_tool.is_some() {
+                    app.on_window_msg(WindowMsg::KeyDown(0x1B));
+                    app.render_once();
+                }
+                assert_eq!(app.activity.hub.active_tool, None);
+                assert_hub_input_invariant(&app, "55_cycle_after_esc");
+            }
+        }
+
+        // 4. All 12 modules across collapse/reopen, notifications, Edge Peek, fullscreen, tab switching & Multi-DPI
+        let all_tools = app.cfg.hub.enabled_tools();
+        assert_eq!(all_tools.len(), 12);
+        app.cfg.hub.tool_persistence = ProductivityToolPersistence::Smart;
+        for (idx, tool) in all_tools.iter().copied().enumerate() {
+            app.activity.hub.close_tool_immediate();
+            app.activity.expanded = true;
+            app.activity.active_tab = ActivityKind::Productivity;
+            app.sync_layout_targets();
+            app.render_once();
+
+            let card = app
+                .hit_regions
+                .iter()
+                .find(|r| r.action == HitAction::HubSelectTool(tool))
+                .cloned()
+                .unwrap();
+            app.handle_left_down(card.x + 15.0, card.y + 15.0);
+            app.handle_left_click(card.x + 15.0, card.y + 15.0);
+
+            // Interrupt with notification or tab switch or Edge Peek
+            if idx % 3 == 0 {
+                let mut ev = SmartActivityEvent::simple(
+                    SysNotifyKind::Volume,
+                    "vol",
+                    "Volume 60%",
+                    "System Output",
+                );
+                ev.level = Some(0.6);
+                app.push_smart_event(ev);
+            } else if idx % 3 == 1 {
+                app.activity.foreground_app_obscuring = true;
+                app.trigger_hover_reveal();
+            } else {
+                app.activity.active_tab = ActivityKind::Media;
+                app.sync_layout_targets();
+                app.activity.active_tab = ActivityKind::Productivity;
+                app.sync_layout_targets();
+            }
+
+            // Fullscreen hide & restore
+            app.activity.gaming_hidden = true;
+            app.activity.expanded = false;
+            app.sync_layout_targets();
+            app.activity.gaming_hidden = false;
+            app.activity.expanded = true;
+            app.sync_layout_targets();
+            app.render_once();
+            assert_hub_input_invariant(&app, "all_12_restore");
+
+            app.activity.hub.close_tool_immediate();
+            app.sync_layout_targets();
+        }
+
+        // 5. Verify DPI scaling (96, 144, 192 DPI) keeps Hub card hits aligned & responsive
+        app.activity.hub.close_tool_immediate();
+        app.activity.expanded = true;
+        app.activity.active_tab = ActivityKind::Productivity;
+        app.sync_layout_targets();
+        for dpi in [96.0f32, 144.0f32, 192.0f32] {
+            let scale = dpi / 96.0;
+            let _ = app.device.resize(
+                (CANVAS_W_DIP * scale).round() as u32,
+                (380.0 * scale).round() as u32,
+                dpi,
+            );
+            app.render_once();
+            let card = app
+                .hit_regions
+                .iter()
+                .find(|r| r.action == HitAction::HubSelectTool(ToolId::Translator))
+                .cloned()
+                .expect("Translator card missing at DPI scale");
+            app.handle_left_down(card.x + card.w * 0.5, card.y + card.h * 0.5);
+            app.handle_left_click(card.x + card.w * 0.5, card.y + card.h * 0.5);
+            assert_eq!(app.activity.hub.active_tool, Some(ToolId::Translator));
+            app.activity.hub.close_tool_immediate();
+        }
+
+        println!("[HUB-DIAG-SUMMARY] {}", app.hub_runtime_diagnostics());
+    }
+
+    #[test]
+    fn productivity_hub_keyboard_editing_focus_ime_and_passive_modes_e2e() {
+        use crate::modules::hub::ActiveTextTarget;
+        use crate::window::island_window::InteractionMode;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SendMessageW, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE, WM_CHAR,
+            WM_KILLFOCUS, WM_MOUSEACTIVATE, WM_SETFOCUS, WS_EX_NOACTIVATE,
+        };
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let Ok(mut app) = App::new(Profiler::new()) else {
+            return;
+        };
+        app.cfg.hub.disabled_tools.clear();
+        app.cfg.auto_collapse_on_leave = true;
+        app.cfg.auto_hide.hide_delay_ms = 120;
+
+        // 1. Passive Mode guarantee (Media / System): WS_EX_NOACTIVATE set & WM_MOUSEACTIVATE == MA_NOACTIVATE
+        app.activity.expanded = true;
+        app.activity.active_tab = ActivityKind::Media;
+        app.sync_layout_targets();
+        app.render_once();
+        assert_eq!(app.window.interaction_mode(), InteractionMode::Passive);
+        unsafe {
+            let ex = GetWindowLongPtrW(app.window.hwnd, GWL_EXSTYLE) as u32;
+            assert_ne!(ex & WS_EX_NOACTIVATE.0, 0, "Passive Media tab must keep WS_EX_NOACTIVATE");
+            let ma = SendMessageW(app.window.hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0;
+            assert_eq!(ma, MA_NOACTIVATE as isize, "Passive tab must return MA_NOACTIVATE");
+        }
+
+        // 2. Notes: create -> multiline + Unicode -> auto-hide suspended while typing -> save -> close -> reopen -> edit -> delete
+        app.activity.active_tab = ActivityKind::Productivity;
+        app.sync_layout_targets();
+        for cycle in 0..3 {
+            app.activity.hub.open_tool(ToolId::Notes, None, &app.cfg.hub);
+            app.anim.tool_morph.snap(1.0);
+            app.window.set_typing_focus(app.activity.hub.wants_keyboard_typing());
+            app.render_once();
+            assert_eq!(app.window.interaction_mode(), InteractionMode::Interactive);
+            unsafe {
+                let ex = GetWindowLongPtrW(app.window.hwnd, GWL_EXSTYLE) as u32;
+                assert_eq!(ex & WS_EX_NOACTIVATE.0, 0, "Interactive Notes must clear WS_EX_NOACTIVATE");
+                let ma = SendMessageW(app.window.hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0;
+                assert_eq!(ma, MA_ACTIVATE as isize, "Interactive Notes must return MA_ACTIVATE");
+                let _ = SendMessageW(app.window.hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+            }
+            assert!(app.window.has_keyboard_focus());
+            app.execute_hub_tool_action(ToolId::Notes, 0, 0); // + New
+            for ch in format!("Note {cycle}\rLine 2 日本").chars() {
+                unsafe {
+                    let _ = SendMessageW(app.window.hwnd, WM_CHAR, WPARAM(ch as usize), LPARAM(0));
+                }
+            }
+            let body = app.activity.hub.notes.as_ref().unwrap().active_note().unwrap().body.clone();
+            assert!(body.contains(&format!("Note {cycle}\nLine 2 日本")));
+
+            // Suspend auto-collapse while editing even if mouse leaves past delay
+            app.hovered = false;
+            app.mouse_left_at = Some(Instant::now() - Duration::from_secs(2));
+            app.on_window_msg(WindowMsg::Timer(TIMER_HOVER_ID));
+            assert!(app.activity.expanded, "Auto-collapse must suspend while typing in Notes");
+
+            // Selection, Shift+Left, Backspace, Delete, Undo/Redo, IME
+            app.handle_key_input(0x24, false, false, false); // Home
+            app.handle_key_input(0x27, true, false, false);  // Shift+Right
+            app.handle_key_input(0x08, false, false, false); // Backspace deletes 'L'
+            assert!(app.activity.hub.notes.as_ref().unwrap().active_note().unwrap().body.contains("ine 2"));
+            app.handle_key_input(0x5A, false, true, false);  // Ctrl+Z Undo restores 'L'
+            assert!(app.activity.hub.notes.as_ref().unwrap().active_note().unwrap().body.contains("Line 2"));
+
+            // Escape closes Notes -> restores Passive Mode
+            app.on_window_msg(WindowMsg::KeyDown(0x1B));
+            assert_eq!(app.activity.hub.active_tool, None);
+            assert_eq!(app.window.interaction_mode(), InteractionMode::Passive);
+
+            // Reopen Notes -> note draft preserved, filter & Delete removes it cleanly
+            app.activity.hub.open_tool(ToolId::Notes, None, &app.cfg.hub);
+            app.execute_hub_tool_action(ToolId::Notes, 98, 0); // NoteSearch
+            app.handle_key_input(0x41, false, true, false); // Ctrl+A
+            app.handle_key_input(0x08, false, false, false); // Clear previous filter
+            unsafe {
+                let _ = SendMessageW(app.window.hwnd, WM_CHAR, WPARAM('N' as usize), LPARAM(0));
+            }
+            assert!(!app.activity.hub.notes.as_ref().unwrap().filtered().is_empty());
+            app.execute_hub_tool_action(ToolId::Notes, 3, 0); // Delete selected note
+            app.execute_hub_tool_action(ToolId::Notes, 98, 0);
+            app.handle_key_input(0x41, false, true, false);
+            app.handle_key_input(0x08, false, false, false);
+            app.on_window_msg(WindowMsg::KeyDown(0x1B));
+        }
+
+        // 3. Tasks: add via Enter -> priority -> due -> inline edit -> complete -> delete -> verify live Hub count
+        app.activity.hub.open_tool(ToolId::Tasks, None, &app.cfg.hub);
+        app.anim.tool_morph.snap(1.0);
+        app.window.set_typing_focus(true);
+        let init_tasks = app.activity.hub.tasks_mut().items.len();
+        for ch in "Fix IME focus".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        app.handle_key_input(0x0D, false, false, false); // Enter submits task
+        app.execute_hub_tool_action(ToolId::Tasks, 7, 0); // cycle due
+        let new_id = app.activity.hub.tasks.as_ref().unwrap().items[0].id;
+        assert_eq!(app.activity.hub.tasks.as_ref().unwrap().items.len(), init_tasks + 1);
+        app.execute_hub_tool_action(ToolId::Tasks, 5, new_id); // Start inline edit
+        assert_eq!(app.activity.hub.text_focus, Some(ActiveTextTarget::TaskEdit(new_id)));
+        app.handle_key_input(0x41, false, true, false); // Ctrl+A
+        for ch in "Edited task".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        app.handle_key_input(0x0D, false, false, false); // Enter commits edit
+        assert_eq!(app.activity.hub.tasks.as_ref().unwrap().items[0].title, "Edited task");
+        app.execute_hub_tool_action(ToolId::Tasks, 3, new_id); // Complete
+        assert!(app.activity.hub.tasks.as_ref().unwrap().items[0].completed);
+        app.execute_hub_tool_action(ToolId::Tasks, 4, new_id); // Delete
+        assert_eq!(app.activity.hub.tasks.as_ref().unwrap().items.len(), init_tasks);
+        app.on_window_msg(WindowMsg::KeyDown(0x1B));
+
+        // 4. Calculator: keyboard input -> close -> reopen -> edit
+        app.activity.hub.open_tool(ToolId::Calculator, None, &app.cfg.hub);
+        app.anim.tool_morph.snap(1.0);
+        for ch in "(12+34)*2".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        app.handle_key_input(0x0D, false, false, false);
+        assert_eq!(app.activity.hub.calculator.as_ref().unwrap().result, "92");
+        app.on_window_msg(WindowMsg::KeyDown(0x1B));
+        app.activity.hub.open_tool(ToolId::Calculator, None, &app.cfg.hub);
+        app.handle_key_input(0x41, false, true, false); // Ctrl+A
+        app.handle_key_input(0x08, false, false, false); // Backspace clears
+        for ch in "5*5".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        app.handle_key_input(0x0D, false, false, false);
+        assert_eq!(app.activity.hub.calculator.as_ref().unwrap().result, "25");
+        app.on_window_msg(WindowMsg::KeyDown(0x1B));
+
+        // 5. Universal Search: type query -> Enter opens Notes cleanly
+        app.activity.hub.open_tool(ToolId::Search, None, &app.cfg.hub);
+        for ch in "Notes".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        app.handle_key_input(0x0D, false, false, false);
+        assert_eq!(app.activity.hub.active_tool, Some(ToolId::Notes));
+        app.on_window_msg(WindowMsg::KeyDown(0x1B));
+
+        // 6. All remaining editable modules: Translator, Launcher, Calendar, WorldClock, ColorPicker HEX & RGB, Clipboard, NotifCenter
+        for (tool, cmd, sample, expected_check) in [
+            (ToolId::Translator, 99u16, "hello", true),
+            (ToolId::Launcher, 99u16, "cmd", true),
+            (ToolId::Calendar, 99u16, "Standup", true),
+            (ToolId::WorldClock, 99u16, "Tokyo", true),
+            (ToolId::Clipboard, 99u16, "http", true),
+            (ToolId::NotifCenter, 99u16, "alert", true),
+        ] {
+            app.activity.hub.open_tool(tool, None, &app.cfg.hub);
+            app.execute_hub_tool_action(tool, cmd, 0);
+            for ch in sample.chars() {
+                app.on_window_msg(WindowMsg::CharInput(ch));
+            }
+            if expected_check {
+                let txt = app.activity.hub.active_text_string(app.activity.hub.text_focus.unwrap());
+                assert!(txt.contains(sample), "{tool:?} failed keyboard input");
+            }
+            app.on_window_msg(WindowMsg::KeyDown(0x1B));
+        }
+
+        // ColorPicker HEX and RGB live inputs + IME composition check
+        app.activity.hub.open_tool(ToolId::ColorPicker, None, &app.cfg.hub);
+        app.execute_hub_tool_action(ToolId::ColorPicker, 98, 0); // ColorHex
+        app.handle_key_input(0x41, false, true, false); // Ctrl+A
+        for ch in "#FF5500".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        let pc = app.activity.hub.color_picker.as_ref().unwrap().preview_color;
+        assert_eq!((pc.r, pc.g, pc.b), (255, 85, 0));
+        app.execute_hub_tool_action(ToolId::ColorPicker, 97, 0); // ColorRgb
+        app.handle_key_input(0x41, false, true, false);
+        for ch in "10, 200, 100".chars() {
+            app.on_window_msg(WindowMsg::CharInput(ch));
+        }
+        let pc2 = app.activity.hub.color_picker.as_ref().unwrap().preview_color;
+        assert_eq!((pc2.r, pc2.g, pc2.b), (10, 200, 100));
+        app.on_window_msg(WindowMsg::ImeStart);
+        assert!(app.window.is_ime_composing());
+        app.on_window_msg(WindowMsg::ImeEnd);
+        assert!(!app.window.is_ime_composing());
+
+        // WM_KILLFOCUS restores Passive Mode cleanly
+        unsafe {
+            let _ = SendMessageW(app.window.hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        }
+        assert!(!app.window.has_keyboard_focus());
+        assert_eq!(app.window.interaction_mode(), InteractionMode::Passive);
+    }
+
+    #[test]
+    fn ai_bridge_end_to_end_named_pipe_mcp_and_ui() {
+        use crate::bridge::ipc::NamedPipeServer;
+        use crate::bridge::mcp::{McpServer, PipeMcpBackend};
+        use crate::bridge::permissions::BridgePermission;
+        use crate::bridge::events::BridgeEventHub;
+        let _ = BridgeEventHub::default();
+
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let Ok(mut app) = App::new(Profiler::new()) else {
+            return;
+        };
+
+        // Start a real isolated Named Pipe server wired to this App's EventBus
+        let pipe_name = format!(r"\\.\pipe\xflot_app_e2e_{}", std::process::id());
+        let _pipe = NamedPipeServer::start(pipe_name.clone(), app.bus.clone());
+        app.ai_bridge.pipe_active = true;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        // Pre-grant permissions for test client "antigravity"
+        app.ai_bridge.permissions.grant_workspace_defaults("antigravity");
+        app.ai_bridge.permissions.grant_permission("antigravity", BridgePermission::ModifySystemSettings);
+
+        // Run MCP client calls on a background thread while the App UI thread pumps bus events
+        let pipe_c = pipe_name.clone();
+        let worker = std::thread::spawn(move || {
+            let mut mcp = McpServer::new(Some("antigravity".into()));
+            let mut backend = PipeMcpBackend { pipe_name: pipe_c };
+
+            let init = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"Google Antigravity","version":"2.0"}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_eq!(init["result"]["serverInfo"]["name"], "xflot-ai-bridge");
+
+            let tools = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                &mut backend,
+            ).unwrap();
+            let tool_list = tools["result"]["tools"].as_array().unwrap();
+            assert!(tool_list.len() >= 55, "expected rich MCP tool catalog, got {}", tool_list.len());
+
+            // 1. Register agent & request approval
+            let reg = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agents.register","arguments":{"session_id":"ag-e2e","agent_name":"Antigravity","project_name":"xflot","current_task":"Refactor bridge","current_stage":"Coding"}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(reg["result"]["isError"], true, "{:?}", reg);
+
+            let appr = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agents.update_activity","arguments":{"session_id":"ag-e2e","status":"waiting_for_approval","approval_request":{"request_id":"req-1","title":"Deploy Build","detail":"Confirm release binary check"}}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(appr["result"]["isError"], true, "{:?}", appr);
+
+            // 2. Create note, task, custom widget, routine, notification, appearance update
+            let n = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"notes.create","arguments":{"title":"Agent Plan","content":"- Wire pipe\n- Verify MCP","tags":["bridge"],"folder":"Work"}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(n["result"]["isError"], true, "{:?}", n);
+
+            let t = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tasks.create","arguments":{"title":"Run E2E suite","priority":"high","project":"AI Bridge","subtasks":["pipe","mcp"]}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(t["result"]["isError"], true, "{:?}", t);
+
+            let w = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"widgets.create","arguments":{"id":"e2e-card","title":"CI Status","placement":"agents_tab","state":{"armed":"false"},"root":{"kind":"container","direction":"column","children":[{"kind":"text","text":"All pipelines green"},{"kind":"toggle","label":"Auto Watch","state_key":"armed","action":{"type":"emit_bridge_event","action_id":"watch_toggled"}}]}}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(w["result"]["isError"], true, "{:?}", w);
+
+            let notif = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"notifications.send","arguments":{"title":"AI Ready","subtitle":"Connected over named pipe","priority":"normal"}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(notif["result"]["isError"], true, "{:?}", notif);
+
+            let app_upd = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"appearance.update","arguments":{"expanded_width":520.0,"tint_color":[70,130,220]}}}"#,
+                &mut backend,
+            ).unwrap();
+            assert_ne!(app_upd["result"]["isError"], true, "{:?}", app_upd);
+
+            let note_id = n["result"]["structuredContent"]["note"]["id"].as_u64().unwrap();
+            let task_id = t["result"]["structuredContent"]["task"]["id"].as_u64().unwrap();
+
+            let res = mcp.handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"xflot://state"}}"#,
+                &mut backend,
+            ).unwrap();
+            let text = res["result"]["contents"][0]["text"].as_str().unwrap();
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(v["counters"]["notes"].as_u64().unwrap() >= 1);
+            assert!(v["counters"]["tasks_total"].as_u64().unwrap() >= 1);
+            assert!(v["counters"]["custom_widgets"].as_u64().unwrap() >= 1);
+            (note_id, task_id)
+        });
+
+        let start = std::time::Instant::now();
+        while !worker.is_finished() && start.elapsed() < std::time::Duration::from_secs(10) {
+            app.process_bus_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.process_bus_events();
+        let (note_id, task_id) = worker.join().unwrap();
+
+        // Verify live UI state & clickable approval + widget toggle
+        assert!((app.cfg.expanded_width - 520.0).abs() < 0.5);
+        assert_eq!(app.cfg.island_glass.tint_color, [70, 130, 220]);
+        assert!(app.activity.bridge_view.sessions.iter().any(|s| s.session_id == "ag-e2e"));
+        assert!(app.activity.bridge_view.widgets.iter().any(|w| w.id == "e2e-card"));
+
+        // Open expanded Agents tab -> click Approve button
+        app.activity.expanded = true;
+        app.activity.active_tab = ActivityKind::Agents;
+        app.ai_bridge.sessions.subview_widgets = false;
+        app.sync_bridge_ui_view();
+        app.anim.expand_t.snap(1.0);
+        app.sync_layout_targets();
+        for _ in 0..40 {
+            app.anim.step(1.0 / 60.0, &app.cfg);
+        }
+        app.render_once();
+        let approve_reg = app
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.action, HitAction::AgentApprove(_)))
+            .cloned()
+            .expect("missing AgentApprove hit region");
+        app.handle_left_down(approve_reg.x + approve_reg.w * 0.5, approve_reg.y + approve_reg.h * 0.5);
+        app.handle_left_click(approve_reg.x + approve_reg.w * 0.5, approve_reg.y + approve_reg.h * 0.5);
+        let sess = app.ai_bridge.sessions.sessions.iter().find(|s| s.session_id == "ag-e2e").unwrap();
+        assert_eq!(
+            sess.approval_request.as_ref().unwrap().decision.as_deref(),
+            Some("approved")
+        );
+
+        // Switch to Custom Widgets subview -> click declarative toggle widget button
+        app.ai_bridge.sessions.subview_widgets = true;
+        app.sync_bridge_ui_view();
+        app.render_once();
+        let target_ui_id = app.ai_bridge.widgets.widgets.iter().find(|w| w.id == "e2e-card").unwrap().ui_id;
+        let w_reg = app
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.action, HitAction::WidgetAction(uid, 0) if uid == target_ui_id))
+            .cloned()
+            .expect("missing WidgetAction hit region");
+        app.handle_left_down(w_reg.x + w_reg.w * 0.5, w_reg.y + w_reg.h * 0.5);
+        app.handle_left_click(w_reg.x + w_reg.w * 0.5, w_reg.y + w_reg.h * 0.5);
+        let widget = app.ai_bridge.widgets.widgets.iter().find(|w| w.id == "e2e-card").unwrap();
+        assert_eq!(widget.state.get("armed").map(|s| s.as_str()), Some("true"));
+
+        // Clean up synthetic test artifacts so real user stores remain spotless
+        let _ = app.activity.hub.notes_mut().delete_note_by_id(note_id);
+        let _ = app.activity.hub.tasks_mut().delete_task_checked(task_id);
+        let _ = app.ai_bridge.widgets.delete_widget("e2e-card");
     }
 }

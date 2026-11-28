@@ -36,6 +36,8 @@ struct PersistedColors {
 pub struct ColorPickerState {
     pub picking: bool,
     pub preview_color: PickedColor,
+    pub hex_input: String,
+    pub rgb_input: String,
     pub loupe_rgb: Vec<[u8; 3]>, // 9x9 magnified grid around cursor
     pub history: Vec<PickedColor>,
     pub status_msg: Option<String>,
@@ -44,9 +46,12 @@ pub struct ColorPickerState {
 
 impl Default for ColorPickerState {
     fn default() -> Self {
+        let preview = PickedColor { r: 56, g: 189, b: 248, pinned: false };
         Self {
             picking: false,
-            preview_color: PickedColor { r: 56, g: 189, b: 248, pinned: false },
+            hex_input: preview.hex(),
+            rgb_input: preview.rgb_str(),
+            preview_color: preview,
             loupe_rgb: Vec::new(),
             history: vec![
                 PickedColor { r: 56, g: 189, b: 248, pinned: true },
@@ -72,6 +77,7 @@ impl ColorPickerState {
                 if !p.colors.is_empty() {
                     self.history = p.colors;
                     self.preview_color = self.history[0];
+                    self.sync_inputs_from_color();
                 }
             }
         }
@@ -124,6 +130,7 @@ impl ColorPickerState {
                     b: ((raw >> 16) & 0xFF) as u8,
                     pinned: false,
                 };
+                self.sync_inputs_from_color();
                 self.loupe_rgb = loupe;
             }
         }
@@ -161,6 +168,69 @@ impl ColorPickerState {
     pub fn release_heavy_resources(&mut self) {
         self.picking = false;
         self.loupe_rgb.clear();
+    }
+
+    pub fn sync_inputs_from_color(&mut self) {
+        self.hex_input = self.preview_color.hex();
+        self.rgb_input = self.preview_color.rgb_str();
+    }
+
+    pub fn apply_hex_input(&mut self) -> bool {
+        let s = self.hex_input.trim().trim_start_matches('#');
+        let parsed = if s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&s[0..2], 16).ok();
+            let g = u8::from_str_radix(&s[2..4], 16).ok();
+            let b = u8::from_str_radix(&s[4..6], 16).ok();
+            match (r, g, b) {
+                (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+                _ => None,
+            }
+        } else if s.len() == 3 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&s[0..1], 16).ok().map(|v| v * 17);
+            let g = u8::from_str_radix(&s[1..2], 16).ok().map(|v| v * 17);
+            let b = u8::from_str_radix(&s[2..3], 16).ok().map(|v| v * 17);
+            match (r, g, b) {
+                (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((r, g, b)) = parsed {
+            self.preview_color = PickedColor { r, g, b, pinned: self.preview_color.pinned };
+            self.rgb_input = self.preview_color.rgb_str();
+            self.status_msg = Some(format!("Applied {}", self.preview_color.hex()));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_rgb_input(&mut self) -> bool {
+        let cleaned = self
+            .rgb_input
+            .trim()
+            .trim_start_matches("rgb(")
+            .trim_start_matches("RGB(")
+            .trim_end_matches(')');
+        let nums: Vec<u8> = cleaned
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u16>().ok().filter(|&v| v <= 255).map(|v| v as u8))
+            .collect();
+        if nums.len() == 3 {
+            self.preview_color = PickedColor {
+                r: nums[0],
+                g: nums[1],
+                b: nums[2],
+                pinned: self.preview_color.pinned,
+            };
+            self.hex_input = self.preview_color.hex();
+            self.status_msg = Some(format!("Applied {}", self.preview_color.rgb_str()));
+            true
+        } else {
+            false
+        }
     }
 }
 

@@ -23,7 +23,9 @@ cargo build
 ```powershell
 cargo build --release
 ```
-The single-file executable is output to `target\release\xflot.exe`.
+The executables are output to:
+- `target\release\xflot.exe` (native Dynamic Island + Taskbar + Liquid Glass + Named Pipe AI Bridge server)
+- `target\release\xflot-cli.exe` (console CLI + stdio / authenticated local HTTP MCP server)
 
 ## Running
 
@@ -31,3 +33,4 @@ The single-file executable is output to `target\release\xflot.exe`.
 - Portable mode: place an empty or customized `xflot.toml` next to `xflot.exe`; `xflot` will read/write configuration locally instead of `%APPDATA%\xflot\config.toml`.
 - Benchmark suite: `.\target\release\xflot.exe --benchmark`
 - Demo state preview: `.\target\release\xflot.exe --demo-state <dormant|compact|split|notification|expanded|settings>`
+- AI Bridge / MCP CLI: `.\target\release\xflot-cli.exe status` or `.\target\release\xflot-cli.exe mcp` (see [AI_BRIDGE.md](AI_BRIDGE.md))

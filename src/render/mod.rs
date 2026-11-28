@@ -6,3 +6,4 @@ pub mod liquid_glass;
 pub mod painter;
 pub mod taskbar_paint;
 pub mod theme;
+pub mod widget_paint;

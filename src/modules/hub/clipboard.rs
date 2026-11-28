@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::w;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -297,6 +298,31 @@ pub fn write_text_to_clipboard(text: &str) -> bool {
         let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, windows::Win32::Foundation::HANDLE(hmem.0)).is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+pub fn read_text_from_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                let hglob = HGLOBAL(h.0);
+                let ptr = GlobalLock(hglob) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 16384 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                    let _ = GlobalUnlock(hglob);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
     }
 }
 

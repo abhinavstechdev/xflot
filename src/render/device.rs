@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_MAP_OPTIONS_READ,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -26,9 +26,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIOutput,
+    IDXGISurface, IDXGISwapChain1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_OUTPUT_DESC, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -53,41 +54,158 @@ pub struct RenderDevice {
     pub height_px: u32,
     pub dpi: f32,
     pub is_warp: bool,
+    pub adapter_name: String,
     pub alpha_premul: bool,
+    pub has_presented: std::sync::atomic::AtomicBool,
+}
+
+fn wide_buf_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Enumerate DXGI hardware adapters and pick the one actually driving `origin_hint`
+/// (usually the iGPU on hybrid laptops), avoiding unnecessary discrete GPU wakeups and
+/// ensuring zero-copy `IDXGIOutputDuplication` matches the monitor's display adapter.
+unsafe fn pick_adapter_for_origin(origin_hint: Option<(i32, i32)>) -> Option<(IDXGIAdapter1, String)> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let mut best_match_dgpu: Option<(IDXGIAdapter1, String)> = None;
+    let mut best_with_output: Option<(IDXGIAdapter1, String, bool)> = None;
+    let mut best_any_igpu: Option<(IDXGIAdapter1, String)> = None;
+    let mut i = 0u32;
+    while let Ok(adapter) = factory.EnumAdapters1(i) {
+        i += 1;
+        let desc: DXGI_ADAPTER_DESC1 = match adapter.GetDesc1() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let name = wide_buf_to_string(&desc.Description);
+        let lname = name.to_ascii_lowercase();
+        let is_igpu = desc.VendorId == 0x8086
+            || (desc.VendorId == 0x1002 && desc.DedicatedVideoMemory <= (4 * 1024 * 1024 * 1024usize))
+            || lname.contains("radeon(tm) graphics")
+            || lname.contains("740m")
+            || lname.contains("780m")
+            || lname.contains("iris")
+            || lname.contains("uhd");
+
+        if is_igpu && best_any_igpu.is_none() {
+            best_any_igpu = Some((adapter.clone(), name.clone()));
+        }
+
+        let mut j = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(j) {
+            j += 1;
+            let odesc: DXGI_OUTPUT_DESC = match output.GetDesc() {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if let Some((px, py)) = origin_hint {
+                let r = odesc.DesktopCoordinates;
+                if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
+                    if is_igpu {
+                        return Some((adapter, name));
+                    } else if best_match_dgpu.is_none() {
+                        best_match_dgpu = Some((adapter.clone(), name.clone()));
+                    }
+                }
+            }
+            if best_with_output.is_none() || (!best_with_output.as_ref().unwrap().2 && is_igpu) {
+                best_with_output = Some((adapter.clone(), name.clone(), is_igpu));
+            }
+            let _: IDXGIOutput = output;
+        }
+    }
+    best_match_dgpu
+        .or_else(|| best_any_igpu)
+        .or_else(|| best_with_output.map(|(a, n, _)| (a, n)))
+}
+
+unsafe fn create_d3d11_device_for_origin(
+    origin_hint: Option<(i32, i32)>,
+) -> Result<(ID3D11Device, bool, String)> {
+    let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut d3d_device: Option<ID3D11Device> = None;
+
+    if let Some((adapter, name)) = pick_adapter_for_origin(origin_hint) {
+        let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter = adapter.cast()?;
+        if D3D11CreateDevice(
+            &adapter_base,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_device),
+            None,
+            None,
+        )
+        .is_ok()
+        {
+            if let Some(dev) = d3d_device.take() {
+                return Ok((dev, false, name));
+            }
+        }
+    }
+
+    let hr = D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        Some(&feature_levels),
+        D3D11_SDK_VERSION,
+        Some(&mut d3d_device),
+        None,
+        None,
+    );
+    let mut is_warp = false;
+    if hr.is_err() {
+        is_warp = true;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_device),
+            None,
+            None,
+        )?;
+    }
+    let dev = d3d_device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let name = if is_warp {
+        "Microsoft Basic Render Driver (WARP)".to_string()
+    } else if let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() {
+        dxgi_dev
+            .GetAdapter()
+            .and_then(|a| a.GetDesc())
+            .map(|d| wide_buf_to_string(&d.Description))
+            .unwrap_or_else(|_| "Hardware GPU".to_string())
+    } else {
+        "Hardware GPU".to_string()
+    };
+    Ok((dev, is_warp, name))
 }
 
 impl RenderDevice {
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
+        Self::new_for_origin(hwnd, width_px, height_px, dpi, None)
+    }
+
+    pub fn new_for_origin(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        origin_hint: Option<(i32, i32)>,
+    ) -> Result<Self> {
         unsafe {
-            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut d3d_device: Option<ID3D11Device> = None;
-            let hr = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                None,
-            );
-            let mut is_warp = false;
-            if hr.is_err() {
-                is_warp = true;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut d3d_device),
-                    None,
-                    None,
-                )?;
-            }
-            let d3d_device = d3d_device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let (d3d_device, is_warp, adapter_name) = create_d3d11_device_for_origin(origin_hint)?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
 
             let d2d_factory: ID2D1Factory1 =
@@ -145,7 +263,9 @@ impl RenderDevice {
                 height_px: h,
                 dpi,
                 is_warp,
+                adapter_name,
                 alpha_premul: true,
+                has_presented: std::sync::atomic::AtomicBool::new(false),
             };
             dev.bind_target_bitmap()?;
             Ok(dev)
@@ -155,35 +275,7 @@ impl RenderDevice {
     /// Creates an opaque hardware-accelerated HWND swap chain for standard captioned windows (Settings).
     pub fn new_for_hwnd(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
         unsafe {
-            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut d3d_device: Option<ID3D11Device> = None;
-            let mut is_warp = false;
-            let hr = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                None,
-            );
-            if hr.is_err() {
-                is_warp = true;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut d3d_device),
-                    None,
-                    None,
-                )?;
-            }
-            let d3d_device = d3d_device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let (d3d_device, is_warp, adapter_name) = create_d3d11_device_for_origin(None)?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -232,7 +324,9 @@ impl RenderDevice {
                 height_px: h,
                 dpi,
                 is_warp,
+                adapter_name,
                 alpha_premul: false,
+                has_presented: std::sync::atomic::AtomicBool::new(false),
             };
             dev.bind_target_bitmap()?;
             Ok(dev)
@@ -313,12 +407,13 @@ impl RenderDevice {
             if let Some(ref dc) = self.dcomp_device {
                 dc.Commit()?;
             }
+            self.has_presented.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     }
 
     pub fn export_png(&mut self, path: &str) -> Result<()> {
-        let Some(src) = self.target_bitmap.clone() else {
+        let Some(target_bmp) = self.target_bitmap.clone() else {
             return Ok(());
         };
         let w = self.width_px;
@@ -331,6 +426,26 @@ impl RenderDevice {
             } else {
                 windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE
             };
+            // After Present() on a FLIP_SEQUENTIAL swap chain (BufferCount=2), the just-rendered
+            // frame resides in buffer index 1 while buffer 0 has rotated to the next backbuffer.
+            let front_bmp = if self.has_presented.load(std::sync::atomic::Ordering::Relaxed) {
+                self.swap_chain.GetBuffer::<IDXGISurface>(1).ok().and_then(|surf| {
+                    let bprops = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: alpha_mode,
+                        },
+                        dpiX: dpi,
+                        dpiY: dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..Default::default()
+                    };
+                    ctx.CreateBitmapFromDxgiSurface(&surf, Some(&bprops)).ok()
+                })
+            } else {
+                None
+            };
+            let src = front_bmp.unwrap_or(target_bmp);
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,

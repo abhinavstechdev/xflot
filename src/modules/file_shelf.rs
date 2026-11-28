@@ -1,5 +1,5 @@
 use crate::activity::types::{FileTrayView, ShelfItem, ShelfSourceKind};
-use crate::core::config::{FileShelfConfig, ShelfViewMode};
+use crate::core::config::FileShelfConfig;
 use crate::core::events::{AppEvent, EventBus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1193,6 +1193,7 @@ pub unsafe fn pointl_to_client_dip(hwnd: HWND, pt: &POINTL) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::ShelfViewMode;
 
     #[test]
     fn duplicate_paths_deduplicated_and_original_refs_never_deleted() {

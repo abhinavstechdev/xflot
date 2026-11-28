@@ -3,7 +3,6 @@
 //! OLE drag-and-drop edge reveal, and precise click-through `SetWindowRgn` cutouts.
 
 use crate::render::geometry::CapsuleRect;
-use crate::render::liquid_glass::exclude_window_from_capture;
 use crate::window::monitor::MonitorInfo;
 use std::collections::VecDeque;
 use windows::core::{implement, w, Result, HSTRING};
@@ -23,11 +22,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_CREATE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HTCLIENT, HWND_NOTOPMOST,
+    HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_CREATE, WM_DPICHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -180,8 +180,6 @@ impl TaskbarWindow {
                 Some(state_ptr as *const _),
             )?;
 
-            let _ = exclude_window_from_capture(hwnd);
-
             let dt: IDropTarget = TaskbarDropTarget {
                 hwnd_raw: hwnd.0 as isize,
             }
@@ -211,11 +209,16 @@ impl TaskbarWindow {
     }
 
     pub fn reposition(&mut self, mon: &MonitorInfo) {
+        self.reposition_with_topmost(mon, true);
+    }
+
+    pub fn reposition_with_topmost(&mut self, mon: &MonitorInfo, topmost: bool) {
         let (x_px, y_px, width_dip, width_px, height_px, dpi) = compute_geometry(mon);
         self.width_dip = width_dip;
         self.width_px = width_px;
         self.height_px = height_px;
         self.dpi = dpi;
+        let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TaskbarWinState;
             if !ptr.is_null() {
@@ -224,12 +227,36 @@ impl TaskbarWindow {
             }
             let _ = SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                z,
                 x_px,
                 y_px,
                 width_px as i32,
                 height_px as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn set_topmost(&self, topmost: bool) {
+        let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
     }

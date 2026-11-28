@@ -1,16 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod activity;
-mod animation;
-mod core;
-mod integration;
-mod modules;
-mod render;
-mod ui;
-mod window;
-
-use crate::core::app::App;
-use crate::core::profiler::Profiler;
+use xflot::core::app::App;
+use xflot::core::profiler::Profiler;
 use windows::core::w;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
@@ -22,8 +13,8 @@ use windows::Win32::UI::HiDpi::{
 
 fn install_panic_logger() {
     std::panic::set_hook(Box::new(|info| {
-        if crate::integration::taskbar_shell::is_shell_taskbar_hidden_by_xflot() {
-            crate::integration::taskbar_shell::emergency_restore_shell_taskbar();
+        if xflot::integration::taskbar_shell::is_shell_taskbar_hidden_by_xflot() {
+            xflot::integration::taskbar_shell::emergency_restore_shell_taskbar();
         }
         let dir = std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)
@@ -37,12 +28,13 @@ fn install_panic_logger() {
 
 fn main() {
     install_panic_logger();
-    let _ = crate::integration::taskbar_shell::recover_crashed_session_taskbar();
+    let _ = xflot::integration::taskbar_shell::recover_crashed_session_taskbar();
     let profiler = Profiler::new();
     let args: Vec<String> = std::env::args().collect();
     let is_benchmark = args.iter().any(|a| a == "--benchmark");
     let is_export_png = args.iter().any(|a| a == "--export-screenshots");
     let is_diag_media = args.iter().any(|a| a == "--diag-media");
+    let is_diag_screenshots = args.iter().any(|a| a == "--diag-screenshots");
     let demo_state = args
         .windows(2)
         .find(|w| w[0] == "--demo-state")
@@ -51,7 +43,7 @@ fn main() {
     if is_diag_media {
         unsafe {
             let _ = OleInitialize(None);
-            let report = crate::modules::media::diagnose_live_gsmtc_sessions(&crate::core::config::Config::load().media);
+            let report = xflot::modules::media::diagnose_live_gsmtc_sessions(&xflot::core::config::Config::load().media);
             println!("{}", report);
             let dir = std::env::var_os("APPDATA")
                 .map(std::path::PathBuf::from)
@@ -59,6 +51,20 @@ fn main() {
                 .join("xflot");
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("media-diag.log"), &report);
+            OleUninitialize();
+        }
+        return;
+    }
+
+    if is_diag_screenshots {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = OleInitialize(None);
+        }
+        let report = xflot::core::app::run_screenshot_diagnostic_suite();
+        println!("{}", report);
+        let _ = std::fs::write("diag_screenshot_report.txt", &report);
+        unsafe {
             OleUninitialize();
         }
         return;

@@ -1,4 +1,6 @@
 use crate::animation::portal::{draw_portal_glass_indicator, IndicatorRect, PortalIndicator};
+use crate::bridge::permissions::BridgePermission;
+use crate::bridge::AiBridgeUiSnapshot;
 use crate::core::config::{
     BackgroundStyle, ClickBehavior, CompactSysMetric, Config, HoverBehavior, Preset, SysCardKind,
     SysMonPerfMode,
@@ -7,6 +9,11 @@ use crate::core::events::{AppEvent, EventBus, NotificationAccessState};
 use crate::core::profiler::PerfSnapshot;
 use crate::integration::startup::set_launch_at_startup;
 use crate::render::device::RenderDevice;
+use crate::render::geometry::CapsuleRect;
+use crate::render::liquid_glass::{
+    BackdropTestPattern, GlassDiagnostics, GlassDrawRequest, GlassEdgeMode, LiquidGlassEngine,
+    ResolvedQualityTier,
+};
 use crate::render::theme::{rgba, ThemeTokens};
 use crate::window::monitor::enumerate_monitors;
 use std::cell::RefCell;
@@ -15,7 +22,8 @@ use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+    ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -49,6 +57,9 @@ enum SettingsCategory {
     ModulesPerf = 5,
     SystemMon = 6,
     SmartActivities = 7,
+    ScreenshotCompat = 8,
+    Diagnostics = 9,
+    AiBridge = 10,
 }
 
 #[derive(Clone)]
@@ -59,6 +70,9 @@ enum SettingAction {
     HoverBeh(HoverBehavior),
     ClickBeh(ClickBehavior),
     HoverReveal(crate::core::config::HoverRevealTarget),
+    SetHubToolPersistence(crate::core::config::ProductivityToolPersistence),
+    SetScreenshotVisibility(crate::core::config::ScreenshotVisibilityMode),
+    ToggleScreenshotLiveToast,
     ToggleReducedMotion,
     ToggleUltraLow,
     ToggleAutoHide,
@@ -119,6 +133,8 @@ enum SettingAction {
     ResetHubTools,
     StudioSelectTarget(bool),
     StudioSyncBoth,
+    StudioSetPattern(BackdropTestPattern),
+    ToggleDebugRawBackdrop,
     SetGlassQuality(crate::core::config::GlassQualityMode),
     ApplyGlassPreset(crate::core::config::GlassMaterialPreset),
     SetGlassGeometry(crate::core::config::GeometryStyle),
@@ -132,6 +148,18 @@ enum SettingAction {
     StepTaskbarMetric(u8, f32),
     ToggleTaskbarOpt(u8),
     ToggleTaskbarWidget(u8),
+    BridgeToggleEnabled,
+    BridgeToggleHttp,
+    BridgeCopyClientConfig(&'static str),
+    BridgeSelectClient(usize),
+    BridgeGrantWorkspace(String),
+    BridgeTogglePerm(String, BridgePermission),
+    BridgeRevokeClient(String),
+    BridgeDisconnectSession(u64),
+    BridgeToggleWidget(String),
+    BridgeDeleteWidget(String),
+    BridgeResetPerms,
+    BridgeClearAudit,
     ResetDefaults,
     Close,
 }
@@ -168,6 +196,13 @@ struct SettingsState {
     anim_timer_on: bool,
     btns: Vec<SettingBtn>,
     studio_target_taskbar: bool,
+    studio_glass: Option<LiquidGlassEngine>,
+    studio_pattern: BackdropTestPattern,
+    diag: GlassDiagnostics,
+    bridge_snap: AiBridgeUiSnapshot,
+    selected_bridge_client_idx: usize,
+    bridge_status_banner: Option<String>,
+    last_edit_at: Option<std::time::Instant>,
     closed: bool,
 }
 
@@ -184,6 +219,7 @@ impl SettingsWindow {
         active_media: Option<(String, String)>,
         notif_access: NotificationAccessState,
         notif_history_len: usize,
+        diag: GlassDiagnostics,
     ) -> Result<Self> {
         unsafe {
             let hinst = GetModuleHandleW(None)?;
@@ -270,6 +306,8 @@ impl SettingsWindow {
             let hover_idx = hover_index(cfg.hover_behavior);
             let click_idx = click_index(cfg.click_behavior);
 
+            let studio_glass = LiquidGlassEngine::new(&dev.d3d_device, cfg.monitor_index.unwrap_or(0)).ok();
+
             let state = Rc::new(RefCell::new(SettingsState {
                 hwnd,
                 dev,
@@ -294,6 +332,13 @@ impl SettingsWindow {
                 anim_timer_on: false,
                 btns: Vec::new(),
                 studio_target_taskbar: false,
+                studio_glass,
+                studio_pattern: BackdropTestPattern::StudioCalibration,
+                diag,
+                bridge_snap: AiBridgeUiSnapshot::default(),
+                selected_bridge_client_idx: 0,
+                bridge_status_banner: None,
+                last_edit_at: None,
                 closed: false,
             }));
 
@@ -320,17 +365,37 @@ impl SettingsWindow {
         active_media: Option<(String, String)>,
         notif_access: NotificationAccessState,
         notif_history_len: usize,
+        diag: GlassDiagnostics,
     ) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             if s.closed {
                 return;
             }
             s.perf = perf;
-            s.cfg = cfg.clone();
+            let recent_edit = s
+                .last_edit_at
+                .map(|t| t.elapsed().as_millis() < 650)
+                .unwrap_or(false);
+            if !recent_edit {
+                s.cfg = cfg.clone();
+            }
             s.active_media = active_media;
             s.notif_access = notif_access;
             s.notif_history_len = notif_history_len;
+            s.diag = diag;
             if !s.any_portal_active() {
+                s.render();
+            }
+        }
+    }
+
+    pub fn update_bridge(&mut self, bridge: AiBridgeUiSnapshot) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.closed {
+                return;
+            }
+            s.bridge_snap = bridge;
+            if !s.any_portal_active() && s.category == SettingsCategory::AiBridge {
                 s.render();
             }
         }
@@ -352,7 +417,7 @@ impl SettingsWindow {
             s.category = SettingsCategory::GlassStudio;
             s.cat_portal.select(
                 1,
-                IndicatorRect { x: 109.0, y: 54.0, w: 80.0, h: 30.0, radius: 15.0 },
+                IndicatorRect { x: 95.0, y: 54.0, w: 73.0, h: 30.0, radius: 15.0 },
                 true,
                 1.0,
             );
@@ -367,13 +432,73 @@ impl SettingsWindow {
             s.category = SettingsCategory::Taskbar;
             s.cat_portal.select(
                 2,
-                IndicatorRect { x: 194.0, y: 54.0, w: 80.0, h: 30.0, radius: 15.0 },
+                IndicatorRect { x: 172.0, y: 54.0, w: 73.0, h: 30.0, radius: 15.0 },
                 true,
                 1.0,
             );
             s.render();
             s.render();
             let _ = s.dev.export_png(path);
+        }
+    }
+
+    pub fn select_capture_and_export(&self, path: &str) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.category = SettingsCategory::ScreenshotCompat;
+            s.cat_portal.select(
+                8,
+                IndicatorRect { x: 569.0, y: 54.0, w: 66.0, h: 30.0, radius: 15.0 },
+                true,
+                1.0,
+            );
+            s.render();
+            s.render();
+            let _ = s.dev.export_png(path);
+        }
+    }
+
+    pub fn select_diagnostics_and_export(&self, path: &str) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.category = SettingsCategory::Diagnostics;
+            s.cat_portal.select(
+                9,
+                IndicatorRect { x: 639.0, y: 54.0, w: 66.0, h: 30.0, radius: 15.0 },
+                true,
+                1.0,
+            );
+            s.render();
+            s.render();
+            let _ = s.dev.export_png(path);
+        }
+    }
+
+    pub fn export_optical_acceptance_variant(
+        &self,
+        preset: crate::core::config::GlassMaterialPreset,
+        pattern: BackdropTestPattern,
+        opacity: f32,
+        path: &str,
+    ) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            let old_op = s.cfg.opacity;
+            let old_prof = s.cfg.island_glass.clone();
+            let old_bg = s.cfg.background_style;
+            s.category = SettingsCategory::GlassStudio;
+            s.studio_target_taskbar = false;
+            s.studio_pattern = pattern;
+            s.cfg.opacity = opacity.clamp(0.15, 1.0);
+            s.cfg.background_style = if preset == crate::core::config::GlassMaterialPreset::PureBlack {
+                BackgroundStyle::PureBlack
+            } else {
+                BackgroundStyle::LiquidGlass
+            };
+            s.cfg.island_glass.apply_preset(preset);
+            s.render();
+            s.render();
+            let _ = s.dev.export_png(path);
+            s.cfg.opacity = old_op;
+            s.cfg.island_glass = old_prof;
+            s.cfg.background_style = old_bg;
         }
     }
 }
@@ -423,6 +548,72 @@ impl SettingsState {
         let tokens = ThemeTokens::from_config(&self.cfg, None);
         let ctx = self.dev.d2d_context.clone();
 
+        // Render live optical HLSL glass shader preview onto offscreen GPU surface before BeginDraw
+        let studio_preview_bmp = if self.category == SettingsCategory::GlassStudio {
+            let prof = if self.studio_target_taskbar {
+                self.cfg.taskbar_glass.clone()
+            } else {
+                self.cfg.island_glass.clone()
+            };
+            let is_pure_black = prof.preset == crate::core::config::GlassMaterialPreset::PureBlack
+                || self.cfg.background_style == BackgroundStyle::PureBlack;
+            if !is_pure_black {
+                if let Some(ref mut sg) = self.studio_glass {
+                    sg.sampler.synthetic_fallback = true;
+                    sg.sampler.split_center_u = 146.0 / WND_W;
+                    let scale = (self.dev.dpi / 96.0).max(1.0);
+                    let w_px = (244.0 * scale).round().max(64.0) as u32;
+                    let h_px = (164.0 * scale).round().max(64.0) as u32;
+                    let _ = sg.sampler.ensure_pattern_backdrop(
+                        &self.dev.d3d_device,
+                        self.studio_pattern,
+                        self.dev.width_px.max(w_px),
+                        self.dev.height_px.max(h_px),
+                    );
+                    let preview_rect = CapsuleRect {
+                        x: 40.0,
+                        y: 318.0,
+                        w: 212.0,
+                        h: 92.0,
+                        radius: prof.corner_curvature.clamp(8.0, 38.0),
+                    };
+                    let amb = if matches!(
+                        prof.preset,
+                        crate::core::config::GlassMaterialPreset::ClearLiquidGlass
+                            | crate::core::config::GlassMaterialPreset::CrystalGlass
+                    ) {
+                        0.03
+                    } else {
+                        0.08
+                    };
+                    let req = GlassDrawRequest {
+                        main_rect: preview_rect,
+                        drop_rect: None,
+                        edge_mode: GlassEdgeMode::Floating,
+                        meniscus: 0.0,
+                        alpha_mul: self.cfg.opacity.clamp(0.15, 1.0),
+                        accent_rgb: self.cfg.accent_color,
+                        hover_sheen_x: 0.5,
+                        screen_origin_px: (0, 0),
+                        canvas_px: (self.dev.width_px, self.dev.height_px),
+                        scale,
+                        profile: prof,
+                        tier: ResolvedQualityTier::Ultra,
+                        ambient_tint_alpha: amb,
+                        self_occlude: false,
+                        debug_raw_backdrop: self.cfg.debug_show_raw_backdrop,
+                    };
+                    sg.render_to_d2d_bitmap(&self.dev, 0, &req).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         unsafe {
             ctx.BeginDraw();
             ctx.Clear(Some(&D2D1_COLOR_F {
@@ -437,23 +628,26 @@ impl SettingsState {
             self.draw_btn("Reset Defaults", 514.0, 16.0, 114.0, 28.0, false, &tokens, SettingAction::ResetDefaults);
             self.draw_btn("Done", 636.0, 16.0, 72.0, 28.0, true, &tokens, SettingAction::Close);
 
-            // Category Selector Bar with Portal Transformation
+            // Category Selector Bar with Portal Transformation (11 tabs)
             let cats = [
                 (SettingsCategory::Appearance, "Island"),
-                (SettingsCategory::GlassStudio, "Glass Studio"),
+                (SettingsCategory::GlassStudio, "Studio"),
                 (SettingsCategory::Taskbar, "Taskbar"),
                 (SettingsCategory::Behavior, "Behavior"),
                 (SettingsCategory::AutoHide, "Auto-Hide"),
                 (SettingsCategory::ModulesPerf, "Modules"),
                 (SettingsCategory::SystemMon, "System"),
-                (SettingsCategory::SmartActivities, "Activities"),
+                (SettingsCategory::SmartActivities, "Activity"),
+                (SettingsCategory::ScreenshotCompat, "Capture"),
+                (SettingsCategory::Diagnostics, "Diag"),
+                (SettingsCategory::AiBridge, "AI Bridge"),
             ];
-            let cat_track_x = 24.0;
+            let cat_track_x = 18.0;
             let cat_track_y = 54.0;
-            let cat_w = 80.0;
+            let cat_w = 60.0;
             let cat_h = 30.0;
-            let cat_gap = 5.0;
-            self.draw_recessed_track(cat_track_x - 3.0, cat_track_y - 3.0, 682.0, cat_h + 6.0, 18.0);
+            let cat_gap = 3.2;
+            self.draw_recessed_track(cat_track_x - 3.0, cat_track_y - 3.0, 698.0, cat_h + 6.0, 18.0);
             for (i, (c, _)) in cats.iter().enumerate() {
                 let bx = cat_track_x + i as f32 * (cat_w + cat_gap);
                 let rect = IndicatorRect {
@@ -482,9 +676,9 @@ impl SettingsState {
                 self.draw_txt(
                     &self.fmt_btn,
                     label,
-                    bx + 4.0,
+                    bx + 2.0,
                     cat_track_y,
-                    bx + cat_w - 4.0,
+                    bx + cat_w - 2.0,
                     cat_track_y + cat_h,
                     if self.category == *c { tokens.text_primary } else { tokens.text_secondary },
                 );
@@ -493,13 +687,16 @@ impl SettingsState {
             // Category Body
             match self.category {
                 SettingsCategory::Appearance => self.render_appearance(&ctx, &tokens),
-                SettingsCategory::GlassStudio => self.render_glass_studio(&tokens),
+                SettingsCategory::GlassStudio => self.render_glass_studio(&ctx, studio_preview_bmp.as_ref(), &tokens),
                 SettingsCategory::Taskbar => self.render_taskbar(&tokens),
                 SettingsCategory::Behavior => self.render_behavior(&ctx, &tokens),
                 SettingsCategory::AutoHide => self.render_auto_hide(&ctx, &tokens),
                 SettingsCategory::ModulesPerf => self.render_modules_perf(&ctx, &tokens),
                 SettingsCategory::SystemMon => self.render_system_mon(&ctx, &tokens),
                 SettingsCategory::SmartActivities => self.render_smart_activities(&tokens),
+                SettingsCategory::ScreenshotCompat => self.render_screenshot_compat(&ctx, &tokens),
+                SettingsCategory::Diagnostics => self.render_diagnostics(&ctx, &tokens),
+                SettingsCategory::AiBridge => self.render_ai_bridge(&tokens),
             }
 
             // Persistent Footer Telemetry Bar
@@ -622,7 +819,7 @@ impl SettingsState {
 
         // Geometry & Fine Tuning
         self.draw_txt(&self.fmt_label, "Geometry & Placement", 24.0, 260.0, 260.0, 280.0, tokens.text_secondary);
-        let op_lbl = format!("Opacity: {:.0}%", self.cfg.opacity * 100.0);
+        let op_lbl = format!("Shell Opacity: {:.0}%", self.cfg.opacity * 100.0);
         self.draw_txt(&self.fmt_label, &op_lbl, 24.0, 292.0, 145.0, 318.0, tokens.text_primary);
         self.draw_btn("-", 148.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOpacity(-0.05));
         self.draw_btn("+", 184.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOpacity(0.05));
@@ -874,6 +1071,36 @@ impl SettingsState {
         self.draw_txt(&self.fmt_label, &ad_lbl, 268.0, 380.0, 404.0, 406.0, tokens.text_primary);
         self.draw_btn("-", 408.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHideDelayMs(-100));
         self.draw_btn("+", 444.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHideDelayMs(100));
+
+        // Productivity Tool Persistence on Collapse
+        self.draw_txt(
+            &self.fmt_label,
+            "Productivity Tool Persistence",
+            24.0,
+            422.0,
+            340.0,
+            442.0,
+            tokens.text_secondary,
+        );
+        let persist_modes = [
+            (crate::core::config::ProductivityToolPersistence::Smart, "Smart"),
+            (crate::core::config::ProductivityToolPersistence::ResumeLast, "Resume Last Tool"),
+            (crate::core::config::ProductivityToolPersistence::ReturnToHub, "Return to Hub"),
+        ];
+        let pw = 204.0;
+        for (i, (pm, lbl)) in persist_modes.iter().enumerate() {
+            let px = 24.0 + i as f32 * (pw + 12.0);
+            self.draw_btn(
+                lbl,
+                px,
+                448.0,
+                pw,
+                30.0,
+                self.cfg.hub.tool_persistence == *pm,
+                tokens,
+                SettingAction::SetHubToolPersistence(*pm),
+            );
+        }
     }
 
     unsafe fn render_modules_perf(&mut self, _ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
@@ -1191,76 +1418,387 @@ impl SettingsState {
         self.draw_btn("Reduced Motion", 442.0, 414.0, 210.0, 28.0, self.cfg.reduced_motion, tokens, SettingAction::ToggleReducedMotion);
     }
 
-    unsafe fn render_glass_studio(&mut self, tokens: &ThemeTokens) {
+    unsafe fn render_screenshot_compat(
+        &mut self,
+        ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        tokens: &ThemeTokens,
+    ) {
+        use crate::core::config::ScreenshotVisibilityMode;
+        let _ = ctx;
+
+        self.draw_txt(
+            &self.fmt_label,
+            "Screenshot Compatibility (Windows Snipping Tool, Win+Shift+S, PrtScn, OBS & Game Bar)",
+            24.0,
+            96.0,
+            690.0,
+            116.0,
+            tokens.text_secondary,
+        );
+
+        let modes = ScreenshotVisibilityMode::all();
+        let descs: [(&str, &str); 3] = [
+            (
+                "Keep Island & Taskbar visible inside Windows captures (Default).",
+                "Uses self-occlude perimeter Liquid Glass sampling with zero feedback loops.",
+            ),
+            (
+                "Exclude Island & Taskbar via WDA_EXCLUDEFROMCAPTURE (0x11).",
+                "Captures windows cleanly underneath without Island or Taskbar.",
+            ),
+            (
+                "Include normally; auto-hide & yield Z-order on capture overlays.",
+                "Pauses DXGI duplication during Win+Shift+S & Snipping Tool selection.",
+            ),
+        ];
+        for (i, mode) in modes.iter().enumerate() {
+            let y = 126.0 + i as f32 * 64.0;
+            let active = self.cfg.screenshot_visibility == *mode;
+            self.draw_btn(
+                mode.label(),
+                24.0,
+                y,
+                168.0,
+                36.0,
+                active,
+                tokens,
+                SettingAction::SetScreenshotVisibility(*mode),
+            );
+            let (line1, line2) = descs[i];
+            self.draw_txt(
+                &self.fmt_label,
+                line1,
+                206.0,
+                y,
+                696.0,
+                y + 18.0,
+                if active { tokens.text_primary } else { tokens.text_secondary },
+            );
+            self.draw_txt(
+                &self.fmt_label,
+                line2,
+                206.0,
+                y + 18.0,
+                696.0,
+                y + 36.0,
+                tokens.text_secondary,
+            );
+        }
+
+        // Capture Notification & Diagnostics Status
+        self.draw_txt(
+            &self.fmt_label,
+            "Screenshot Overlay & Optical Capture Status",
+            24.0,
+            326.0,
+            420.0,
+            346.0,
+            tokens.text_secondary,
+        );
+        self.draw_btn(
+            "Screenshot Captured Toast",
+            24.0,
+            354.0,
+            236.0,
+            30.0,
+            self.cfg.smart.toggles.screenshot,
+            tokens,
+            SettingAction::ToggleScreenshotLiveToast,
+        );
+
+        let affinity_lbl = match self.cfg.screenshot_visibility {
+            ScreenshotVisibilityMode::HideIsland => "Affinity: WDA_EXCLUDEFROMCAPTURE (0x11)",
+            ScreenshotVisibilityMode::IncludeIsland => "Affinity: WDA_NONE (Included in captures)",
+            ScreenshotVisibilityMode::SmartCapture => "Affinity: WDA_NONE + Smart Overlay Auto-Hide",
+        };
+        let glass_lbl = if self.cfg.screenshot_visibility == ScreenshotVisibilityMode::HideIsland {
+            "Optical Sampling: Direct Desktop Duplication (Excluded Window)"
+        } else {
+            "Optical Sampling: Self-Occlude Perimeter Projection (Feedback-Free)"
+        };
+        let paused_lbl = if crate::render::liquid_glass::is_external_capture_paused() {
+            "External Capture Arbitration: Paused for Active Overlay"
+        } else {
+            "External Capture Arbitration: Active & Focus-Safe (Never Intercepts Hotkeys)"
+        };
+        self.draw_txt(&self.fmt_label, affinity_lbl, 276.0, 354.0, 692.0, 376.0, tokens.text_primary);
+        self.draw_txt(&self.fmt_label, glass_lbl, 24.0, 396.0, 692.0, 418.0, tokens.text_secondary);
+        self.draw_txt(&self.fmt_label, paused_lbl, 24.0, 420.0, 692.0, 442.0, tokens.text_secondary);
+    }
+
+    unsafe fn render_glass_studio(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        preview_bmp: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+        tokens: &ThemeTokens,
+    ) {
         use crate::core::config::{GeometryStyle, GlassMaterialPreset, GlassQualityMode};
 
         // 1. Target Profile & Adaptive Quality Row
-        self.draw_txt(&self.fmt_label, "Appearance Studio Target", 24.0, 96.0, 220.0, 114.0, tokens.text_secondary);
-        self.draw_btn("Dynamic Island Glass", 24.0, 118.0, 148.0, 28.0, !self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(false));
-        self.draw_btn("Taskbar Glass", 178.0, 118.0, 126.0, 28.0, self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(true));
-        self.draw_btn("Sync Both", 310.0, 118.0, 88.0, 28.0, false, tokens, SettingAction::StudioSyncBoth);
+        self.draw_txt(&self.fmt_label, "Studio Target", 24.0, 94.0, 220.0, 112.0, tokens.text_secondary);
+        self.draw_btn("Dynamic Island Glass", 24.0, 114.0, 148.0, 26.0, !self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(false));
+        self.draw_btn("Taskbar Glass", 178.0, 114.0, 124.0, 26.0, self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(true));
+        self.draw_btn("Sync Both", 308.0, 114.0, 88.0, 26.0, false, tokens, SettingAction::StudioSyncBoth);
 
-        self.draw_txt(&self.fmt_label, "Adaptive Render Quality", 418.0, 96.0, 680.0, 114.0, tokens.text_secondary);
+        self.draw_txt(&self.fmt_label, "Adaptive Quality", 418.0, 94.0, 680.0, 112.0, tokens.text_secondary);
         for (i, qm) in GlassQualityMode::all().iter().enumerate() {
             let x = 418.0 + i as f32 * 73.0;
-            self.draw_btn(qm.label(), x, 118.0, 68.0, 28.0, self.cfg.glass_quality == *qm, tokens, SettingAction::SetGlassQuality(*qm));
+            self.draw_btn(qm.label(), x, 114.0, 68.0, 26.0, self.cfg.glass_quality == *qm, tokens, SettingAction::SetGlassQuality(*qm));
         }
 
-        // Snapshot target profile
         let prof = if self.studio_target_taskbar {
             self.cfg.taskbar_glass.clone()
         } else {
             self.cfg.island_glass.clone()
         };
 
-        // 2. Material Presets (6 presets)
-        self.draw_txt(&self.fmt_label, "Liquid Glass Material Preset", 24.0, 156.0, 280.0, 174.0, tokens.text_secondary);
+        // 2. 7 Optical Material Presets
+        self.draw_txt(&self.fmt_label, "Liquid Glass Material Presets (7 Distinct Optical Profiles)", 24.0, 146.0, 460.0, 164.0, tokens.text_secondary);
         for (i, preset) in GlassMaterialPreset::all().iter().enumerate() {
-            let x = 24.0 + i as f32 * 114.0;
-            self.draw_btn(preset.label(), x, 178.0, 108.0, 28.0, prof.preset == *preset, tokens, SettingAction::ApplyGlassPreset(*preset));
+            let x = 24.0 + i as f32 * 98.0;
+            self.draw_btn(preset.label(), x, 166.0, 94.0, 26.0, prof.preset == *preset, tokens, SettingAction::ApplyGlassPreset(*preset));
         }
 
         // 3. Container Geometry & Tint Palette Row
-        self.draw_txt(&self.fmt_label, "Geometry & Tint Color", 24.0, 214.0, 260.0, 232.0, tokens.text_secondary);
+        self.draw_txt(&self.fmt_label, "Geometry, Adaptive Contrast & Tint", 24.0, 198.0, 340.0, 216.0, tokens.text_secondary);
         for (i, gs) in GeometryStyle::all().iter().enumerate() {
-            let x = 24.0 + i as f32 * 114.0;
-            self.draw_btn(gs.label(), x, 236.0, 108.0, 26.0, prof.geometry_style == *gs, tokens, SettingAction::SetGlassGeometry(*gs));
+            let x = 24.0 + i as f32 * 108.0;
+            self.draw_btn(gs.label(), x, 218.0, 102.0, 24.0, prof.geometry_style == *gs, tokens, SettingAction::SetGlassGeometry(*gs));
         }
-        self.draw_btn("Adaptive Contrast", 252.0, 236.0, 134.0, 26.0, prof.adaptive_contrast, tokens, SettingAction::ToggleGlassAdaptiveContrast);
+        self.draw_btn("Adaptive Contrast", 242.0, 218.0, 134.0, 24.0, prof.adaptive_contrast, tokens, SettingAction::ToggleGlassAdaptiveContrast);
 
         let tints: [(&str, [u8; 3]); 4] = [
+            ("Clear Ice", [238, 246, 255]),
             ("Obsidian", [16, 20, 30]),
             ("Frost", [224, 236, 252]),
-            ("Ice Blue", [168, 210, 255]),
             ("Slate", [42, 48, 62]),
         ];
         for (i, (lbl, rgb)) in tints.iter().enumerate() {
-            let x = 396.0 + i as f32 * 78.0;
-            self.draw_btn(lbl, x, 236.0, 73.0, 26.0, prof.tint_color == *rgb, tokens, SettingAction::SetGlassTint(*rgb));
+            let x = 386.0 + i as f32 * 81.0;
+            self.draw_btn(lbl, x, 218.0, 76.0, 24.0, prof.tint_color == *rgb, tokens, SettingAction::SetGlassTint(*rgb));
         }
 
-        // 4. Real-Time Optical Property Controls (10 parameters in clean 2-column grid)
-        self.draw_txt(&self.fmt_label, "Optical Shader Calibration (Live Preview)", 24.0, 272.0, 380.0, 290.0, tokens.text_secondary);
-        let props: [(u8, String, f32); 10] = [
+        // 4A. Left Column: Live Real-Time Optical Shader Preview (over crisp optical patterns)
+        self.draw_txt(&self.fmt_label, "Real-Time Optical Shader Preview", 24.0, 250.0, 268.0, 268.0, tokens.text_secondary);
+        let patterns: [(&str, BackdropTestPattern); 4] = [
+            ("Grid", BackdropTestPattern::StudioCalibration),
+            ("Checker", BackdropTestPattern::Checkerboard),
+            ("Wall", BackdropTestPattern::ColorfulWallpaper),
+            ("B & W", BackdropTestPattern::SplitBlackWhite),
+        ];
+        for (i, (lbl, pat)) in patterns.iter().enumerate() {
+            let bx = 24.0 + i as f32 * 62.0;
+            self.draw_btn(lbl, bx, 268.0, 58.0, 20.0, self.studio_pattern == *pat, tokens, SettingAction::StudioSetPattern(*pat));
+        }
+
+        let pv_rect = D2D_RECT_F { left: 24.0, top: 294.0, right: 268.0, bottom: 454.0 };
+        ctx.PushAxisAlignedClip(&pv_rect, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        self.brush.SetColor(&rgba(18, 22, 34, 1.0));
+        ctx.FillRectangle(&pv_rect, &self.brush);
+
+        // Paint live D2D test pattern underneath so 50% transparency & Pure Black clearly reveal pattern
+        match self.studio_pattern {
+            BackdropTestPattern::Checkerboard => {
+                let sz = 16.0f32;
+                let cols = ((244.0 / sz).ceil()) as i32;
+                let rows = ((160.0 / sz).ceil()) as i32;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let col = if (r + c) % 2 == 0 { rgba(240, 244, 252, 0.96) } else { rgba(22, 26, 36, 0.96) };
+                        self.brush.SetColor(&col);
+                        ctx.FillRectangle(&D2D_RECT_F {
+                            left: 24.0 + c as f32 * sz,
+                            top: 294.0 + r as f32 * sz,
+                            right: 24.0 + (c + 1) as f32 * sz,
+                            bottom: 294.0 + (r + 1) as f32 * sz,
+                        }, &self.brush);
+                    }
+                }
+            }
+            BackdropTestPattern::SplitBlackWhite => {
+                self.brush.SetColor(&rgba(12, 14, 18, 1.0));
+                ctx.FillRectangle(&D2D_RECT_F { left: 24.0, top: 294.0, right: 146.0, bottom: 454.0 }, &self.brush);
+                self.brush.SetColor(&rgba(246, 248, 252, 1.0));
+                ctx.FillRectangle(&D2D_RECT_F { left: 146.0, top: 294.0, right: 268.0, bottom: 454.0 }, &self.brush);
+                self.brush.SetColor(&rgba(64, 140, 255, 0.72));
+                for y_i in 0..7 {
+                    let y = 304.0 + y_i as f32 * 22.0;
+                    ctx.DrawLine(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: 24.0, y },
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: 268.0, y },
+                        &self.brush, 1.5, None,
+                    );
+                }
+            }
+            BackdropTestPattern::ColorfulWallpaper | BackdropTestPattern::StudioCalibration => {
+                for y_i in 0..8 {
+                    let fy = y_i as f32 / 8.0;
+                    self.brush.SetColor(&rgba(
+                        (48.0 + 165.0 * fy) as u8,
+                        (95.0 + 110.0 * (1.0 - fy)) as u8,
+                        (210.0 - 95.0 * fy) as u8,
+                        0.96,
+                    ));
+                    ctx.FillRectangle(&D2D_RECT_F {
+                        left: 24.0,
+                        top: 294.0 + y_i as f32 * 20.0,
+                        right: 268.0,
+                        bottom: 294.0 + (y_i + 1) as f32 * 20.0,
+                    }, &self.brush);
+                }
+                self.brush.SetColor(&rgba(255, 232, 120, 0.82));
+                for y_i in 1..8 {
+                    let y = 294.0 + y_i as f32 * 20.0;
+                    ctx.DrawLine(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: 24.0, y },
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: 268.0, y },
+                        &self.brush, 1.5, None,
+                    );
+                }
+            }
+        }
+        self.draw_txt(&self.fmt_label, "12:45 Desktop Text  ━━━━  Sharp Lines", 30.0, 302.0, 264.0, 326.0, rgba(255, 255, 255, 0.92));
+        self.draw_txt(&self.fmt_label, "High-Contrast Line  ━━━━  Refraction Test", 30.0, 424.0, 264.0, 448.0, rgba(255, 255, 255, 0.92));
+
+        // Draw actual HLSL Optical Glass bitmap over pattern
+        if let Some(bmp) = preview_bmp {
+            let full = D2D_RECT_F { left: 0.0, top: 0.0, right: WND_W, bottom: WND_H };
+            ctx.DrawBitmap(bmp, Some(&full), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        } else {
+            self.brush.SetColor(&rgba(6, 7, 10, 0.94 * self.cfg.opacity.clamp(0.15, 1.0)));
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 40.0, top: 318.0, right: 252.0, bottom: 410.0 },
+                    radiusX: prof.corner_curvature.clamp(8.0, 38.0),
+                    radiusY: prof.corner_curvature.clamp(8.0, 38.0),
+                },
+                &self.brush,
+            );
+        }
+
+        // Draw sharp 100% undistorted foreground UI sample over the glass preview (affected ONLY by foreground_opacity)
+        let fg_a = prof.foreground_opacity.clamp(0.25, 1.0);
+        self.draw_txt(&self.fmt_btn, "Optical Liquid Glass", 52.0, 336.0, 240.0, 358.0, rgba(250, 252, 255, fg_a));
+        self.draw_txt(&self.fmt_label, "Clear center • Curved rim", 56.0, 362.0, 236.0, 384.0, rgba(215, 226, 246, 0.92 * fg_a));
+        ctx.PopAxisAlignedClip();
+
+        self.brush.SetColor(&rgba(255, 255, 255, 0.22));
+        ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pv_rect, radiusX: 10.0, radiusY: 10.0 }, &self.brush, 1.0, None);
+        let sum_lbl = format!("R:{:.0}%  T:{:.0}%  Tint:{:.0}%  F:{:.0}%  S:{:.0}%",
+            prof.refraction_intensity * 100.0,
+            prof.transparency * 100.0,
+            prof.tint_strength * 100.0,
+            prof.reflection_intensity * 100.0,
+            prof.specular_intensity * 100.0,
+        );
+        self.draw_txt(&self.fmt_label, &sum_lbl, 24.0, 460.0, 272.0, 480.0, tokens.text_secondary);
+
+        // 4B. Right Column: 12 Independent Optical Calibration Controls (6 rows x 2 cols)
+        self.draw_txt(&self.fmt_label, "Independent Optical Parameters", 282.0, 250.0, 620.0, 268.0, tokens.text_secondary);
+        let props: [(u8, String, f32); 12] = [
             (0, format!("Blur: {:.0} px", prof.blur_radius), 2.0),
-            (1, format!("Refraction: {:.0}%", prof.refraction_intensity * 100.0), 0.05),
-            (2, format!("Transp.: {:.0}%", prof.transparency * 100.0), 0.05),
-            (3, format!("Tint Str.: {:.0}%", prof.tint_strength * 100.0), 0.05),
-            (4, format!("Reflection: {:.0}%", prof.reflection_intensity * 100.0), 0.05),
-            (5, format!("Dispersion: {:.0}%", prof.chromatic_dispersion * 100.0), 0.04),
-            (6, format!("Edge Rim: {:.2} px", prof.edge_thickness), 0.15),
+            (1, format!("Refract: {:.0}%", prof.refraction_intensity * 100.0), 0.05),
+            (2, format!("Transp: {:.0}%", prof.transparency * 100.0), 0.05),
+            (3, format!("Tint: {:.0}%", prof.tint_strength * 100.0), 0.05),
+            (4, format!("Fresnel: {:.0}%", prof.reflection_intensity * 100.0), 0.05),
+            (10, format!("Specular: {:.0}%", prof.specular_intensity * 100.0), 0.05),
+            (5, format!("Dispers: {:.0}%", prof.chromatic_dispersion * 100.0), 0.04),
+            (6, format!("Edge Px: {:.2}", prof.edge_thickness), 0.15),
             (7, format!("Shadow: {:.0}%", prof.shadow_intensity * 100.0), 0.05),
-            (8, format!("Curvature: {:.0} px", prof.corner_curvature), 2.0),
-            (9, format!("Speed: {:.2}x", prof.animation_speed), 0.1),
+            (8, format!("Curve: {:.0} px", prof.corner_curvature), 2.0),
+            (11, format!("FG Opac: {:.0}%", prof.foreground_opacity * 100.0), 0.05),
+            (9, format!("Speed: {:.1}x", prof.animation_speed), 0.1),
         ];
         for (idx, (id, lbl, step)) in props.into_iter().enumerate() {
             let col = idx % 2;
             let row = idx / 2;
-            let bx = 24.0 + col as f32 * 348.0;
-            let by = 296.0 + row as f32 * 36.0;
-            self.draw_txt(&self.fmt_label, &lbl, bx, by, bx + 168.0, by + 26.0, tokens.text_primary);
-            self.draw_btn("-", bx + 172.0, by, 38.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, -step));
-            self.draw_btn("+", bx + 216.0, by, 38.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, step));
+            let bx = 282.0 + col as f32 * 214.0;
+            let by = 274.0 + row as f32 * 34.0;
+            self.draw_txt(&self.fmt_label, &lbl, bx, by, bx + 126.0, by + 26.0, tokens.text_primary);
+            self.draw_btn("-", bx + 130.0, by, 34.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, -step));
+            self.draw_btn("+", bx + 168.0, by, 34.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, step));
+        }
+    }
+
+    unsafe fn render_diagnostics(&mut self, ctx: &ID2D1DeviceContext, tokens: &ThemeTokens) {
+        self.draw_txt(
+            &self.fmt_label,
+            "Live Rendering & Optical Pipeline Diagnostics",
+            24.0,
+            96.0,
+            440.0,
+            116.0,
+            tokens.text_secondary,
+        );
+        self.draw_btn(
+            if self.cfg.debug_show_raw_backdrop {
+                "Debug: Raw Backdrop ON"
+            } else {
+                "Debug: Show Raw Backdrop"
+            },
+            468.0,
+            94.0,
+            240.0,
+            24.0,
+            self.cfg.debug_show_raw_backdrop,
+            tokens,
+            SettingAction::ToggleDebugRawBackdrop,
+        );
+
+        let last_cap_str = match self.diag.last_capture_ms_ago {
+            Some(ms) if ms < 1000 => format!("{} ms ago  ({:.1} Hz)", ms, self.diag.capture_fps),
+            Some(ms) => format!("{:.1} s ago  ({:.1} Hz)", ms as f32 / 1000.0, self.diag.capture_fps),
+            None => "Never captured  (0.0 Hz)".into(),
+        };
+        let backdrop_str = if self.diag.backdrop_valid {
+            format!(
+                "VALID — {} ({}x{} crop / {}x{} mon)",
+                self.diag.backdrop_source,
+                self.diag.backdrop_crop_size.0,
+                self.diag.backdrop_crop_size.1,
+                self.diag.capture_resolution.0,
+                self.diag.capture_resolution.1,
+            )
+        } else {
+            format!("INVALID — {}", self.diag.capture_status)
+        };
+
+        let rows: [(&str, String); 11] = [
+            ("Active Rendering Mode", self.diag.render_mode.clone()),
+            ("Renderer & Shader", format!("{} | {}", self.diag.active_backend, self.diag.active_shader)),
+            ("Backdrop Validity & Size", backdrop_str),
+            ("Last Capture & FPS", last_cap_str),
+            ("Shader Execution Status", self.diag.shader_status.clone()),
+            ("Effective Material Params", self.diag.effective_params.clone()),
+            ("Active Material Preset", self.diag.active_material.clone()),
+            ("GPU Adapter & Alpha Mode", format!("{} | {}", if self.diag.adapter_name.is_empty() { "Detecting..." } else { &self.diag.adapter_name }, self.diag.composition_alpha_mode)),
+            ("GPU Texture Memory", format!("{} KB ({:.2} MB)", self.diag.texture_memory_kb, self.diag.texture_memory_kb as f32 / 1024.0)),
+            ("Fallback Status", if self.diag.fallback_active { "FALLBACK ACTIVE (Static / Bypass)".into() } else { "None (Full Optical Pipeline Active)".into() }),
+            ("Fallback Reason / Errors", self.diag.fallback_reason.clone()),
+        ];
+
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let y = 124.0 + i as f32 * 32.0;
+            self.brush.SetColor(&rgba(255, 255, 255, if i % 2 == 0 { 0.045 } else { 0.025 }));
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 24.0, top: y, right: 708.0, bottom: y + 27.0 },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                &self.brush,
+            );
+            self.draw_txt(&self.fmt_label, k, 34.0, y, 224.0, y + 27.0, tokens.text_secondary);
+            let val_col = if (i == 0 || i == 9) && self.diag.fallback_active {
+                tokens.amber
+            } else if (i == 0 || i == 9) && !self.diag.fallback_active {
+                tokens.emerald
+            } else if i == 2 && !self.diag.backdrop_valid {
+                tokens.amber
+            } else {
+                tokens.text_primary
+            };
+            self.draw_txt(&self.fmt_label, v, 230.0, y, 700.0, y + 27.0, val_col);
         }
     }
 
@@ -1327,6 +1865,130 @@ impl SettingsState {
             let bx = 24.0 + col as f32 * 228.0;
             let by = 334.0 + row as f32 * 36.0;
             self.draw_btn(lbl, bx, by, 218.0, 28.0, on, tokens, act);
+        }
+    }
+
+    unsafe fn render_ai_bridge(&mut self, tokens: &ThemeTokens) {
+        let b = self.bridge_snap.clone();
+
+        // 1. Bridge Status, Transports & CLI
+        let pipe_lbl = if b.pipe_listening { "Pipe: Listening" } else { "Pipe: Stopped" };
+        let cli_lbl = if b.cli_path.is_some() { "CLI: Ready" } else { "CLI: Not in dir" };
+        let status_line = format!(
+            "xflot AI Bridge · {} · {} · Tools: {} · Sessions: {} · Widgets: {}",
+            pipe_lbl,
+            cli_lbl,
+            b.tool_count,
+            b.sessions.len(),
+            b.widgets.len()
+        );
+        self.draw_txt(&self.fmt_label, &status_line, 24.0, 96.0, 706.0, 114.0, tokens.text_primary);
+
+        self.draw_btn(
+            if self.cfg.ai_bridge.enabled { "Bridge: Enabled" } else { "Bridge: Disabled" },
+            24.0, 118.0, 134.0, 26.0, self.cfg.ai_bridge.enabled, tokens, SettingAction::BridgeToggleEnabled,
+        );
+        self.draw_btn(
+            if self.cfg.ai_bridge.http_enabled {
+                "Local HTTP: On"
+            } else {
+                "Local HTTP: Off"
+            },
+            166.0, 118.0, 134.0, 26.0, self.cfg.ai_bridge.http_enabled, tokens, SettingAction::BridgeToggleHttp,
+        );
+        self.draw_btn("Reset Perms", 450.0, 118.0, 120.0, 26.0, false, tokens, SettingAction::BridgeResetPerms);
+        self.draw_btn("Clear Audit", 578.0, 118.0, 120.0, 26.0, false, tokens, SettingAction::BridgeClearAudit);
+
+        // 2. Client MCP Config Copy Buttons
+        let cfg_hdr = if let Some(ref banner) = self.bridge_status_banner {
+            format!("Copy MCP Client Config — {}", banner)
+        } else {
+            "Copy Verified MCP Client Config (stdio via xflot-cli.exe)".to_string()
+        };
+        self.draw_txt(&self.fmt_label, &cfg_hdr, 24.0, 150.0, 706.0, 168.0, tokens.text_secondary);
+        let clients_copy: [(&str, &str); 5] = [
+            ("Antigravity", "antigravity"),
+            ("OpenAI Codex", "codex"),
+            ("OpenCode", "opencode"),
+            ("Claude Code", "claude"),
+            ("VS Code", "vscode"),
+        ];
+        for (i, (lbl, key)) in clients_copy.iter().enumerate() {
+            let cx = 24.0 + i as f32 * 136.0;
+            self.draw_btn(lbl, cx, 172.0, 128.0, 25.0, false, tokens, SettingAction::BridgeCopyClientConfig(key));
+        }
+
+        // 3. Per-Agent Clients & Permissions
+        self.draw_txt(&self.fmt_label, "Connected Agents & Per-Client Permissions", 24.0, 204.0, 420.0, 222.0, tokens.text_secondary);
+        if b.clients.is_empty() {
+            self.draw_txt(&self.fmt_label, "No clients registered yet.", 24.0, 226.0, 400.0, 246.0, tokens.text_secondary);
+        } else {
+            let sel_idx = self.selected_bridge_client_idx.min(b.clients.len().saturating_sub(1));
+            for (i, cl) in b.clients.iter().take(4).enumerate() {
+                let cx = 24.0 + i as f32 * 168.0;
+                let tag = if cl.revoked {
+                    format!("{} (Revoked)", cl.client_id)
+                } else {
+                    format!("{} ({})", cl.client_id, cl.tool_calls)
+                };
+                self.draw_btn(&tag, cx, 226.0, 160.0, 24.0, i == sel_idx, tokens, SettingAction::BridgeSelectClient(i));
+            }
+            if let Some(cl) = b.clients.get(sel_idx) {
+                let cid = cl.client_id.clone();
+                self.draw_btn("+Grant Workspace", 24.0, 256.0, 148.0, 23.0, false, tokens, SettingAction::BridgeGrantWorkspace(cid.clone()));
+                self.draw_btn("Revoke Client", 180.0, 256.0, 120.0, 23.0, cl.revoked, tokens, SettingAction::BridgeRevokeClient(cid.clone()));
+
+                let perms: [(BridgePermission, &str); 10] = [
+                    (BridgePermission::ReadState, "Read State"),
+                    (BridgePermission::ManageNotes, "Notes"),
+                    (BridgePermission::ManageTasks, "Tasks"),
+                    (BridgePermission::ControlTimers, "Focus"),
+                    (BridgePermission::ControlMedia, "Media"),
+                    (BridgePermission::CustomizeAppearance, "Glass"),
+                    (BridgePermission::ManageWidgets, "Widgets"),
+                    (BridgePermission::SendNotifications, "Notify"),
+                    (BridgePermission::ReadClipboard, "Clip*"),
+                    (BridgePermission::ModifySystemSettings, "Sys*"),
+                ];
+                for (pi, (perm, plbl)) in perms.iter().enumerate() {
+                    let row = pi / 5;
+                    let col = pi % 5;
+                    let px = 24.0 + col as f32 * 136.0;
+                    let py = 285.0 + row as f32 * 27.0;
+                    let has = cl.permissions.contains(perm);
+                    self.draw_btn(plbl, px, py, 128.0, 22.0, has, tokens, SettingAction::BridgeTogglePerm(cid.clone(), *perm));
+                }
+            }
+        }
+
+        // 4. Active Sessions, Custom Widgets & Audit History
+        self.draw_txt(&self.fmt_label, "Active Sessions & Custom Widgets", 24.0, 344.0, 350.0, 362.0, tokens.text_secondary);
+        if let Some(sess) = b.sessions.first() {
+            let s_txt = format!("{} [{}] — {}", sess.agent_name, sess.status.label(), sess.current_task);
+            self.draw_txt(&self.fmt_label, &s_txt, 24.0, 364.0, 560.0, 384.0, tokens.text_primary);
+            self.draw_btn("Disconnect", 574.0, 362.0, 124.0, 23.0, false, tokens, SettingAction::BridgeDisconnectSession(sess.ui_id));
+        } else {
+            self.draw_txt(&self.fmt_label, "No active agent sessions", 24.0, 364.0, 360.0, 384.0, tokens.text_secondary);
+        }
+
+        if let Some(w) = b.widgets.first() {
+            let w_txt = format!("Widget '{}' ({}) — {}", w.title, w.id, if w.visible { "Visible" } else { "Hidden" });
+            self.draw_txt(&self.fmt_label, &w_txt, 24.0, 390.0, 490.0, 410.0, tokens.text_primary);
+            self.draw_btn(if w.visible { "Hide" } else { "Show" }, 500.0, 388.0, 90.0, 23.0, w.visible, tokens, SettingAction::BridgeToggleWidget(w.id.clone()));
+            self.draw_btn("Delete", 598.0, 388.0, 100.0, 23.0, false, tokens, SettingAction::BridgeDeleteWidget(w.id.clone()));
+        } else {
+            self.draw_txt(&self.fmt_label, "No custom widgets created", 24.0, 390.0, 360.0, 410.0, tokens.text_secondary);
+        }
+
+        self.draw_txt(&self.fmt_label, "Recent Tool Calls & Audit Log", 24.0, 418.0, 350.0, 436.0, tokens.text_secondary);
+        if b.recent_audit.is_empty() {
+            self.draw_txt(&self.fmt_label, "No tool calls recorded yet.", 24.0, 438.0, 500.0, 460.0, tokens.text_secondary);
+        } else {
+            for (i, entry) in b.recent_audit.iter().take(2).enumerate() {
+                let line = format!("#{} [{}] {} -> {:?} ({} us)", entry.seq, entry.client_id, entry.tool, entry.outcome, entry.duration_us);
+                let ry = 438.0 + i as f32 * 22.0;
+                self.draw_txt(&self.fmt_label, &line, 24.0, ry, 700.0, ry + 20.0, tokens.text_primary);
+            }
         }
     }
 
@@ -1483,6 +2145,15 @@ impl SettingsState {
                 let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
                 self.reveal_portal.select(idx, rect, rm, spd);
                 self.cfg.auto_hide.hover_target = rv;
+            }
+            SettingAction::SetHubToolPersistence(mode) => {
+                self.cfg.hub.tool_persistence = mode;
+            }
+            SettingAction::SetScreenshotVisibility(mode) => {
+                self.cfg.screenshot_visibility = mode;
+            }
+            SettingAction::ToggleScreenshotLiveToast => {
+                self.cfg.smart.toggles.screenshot = !self.cfg.smart.toggles.screenshot;
             }
             SettingAction::ToggleReducedMotion => self.cfg.reduced_motion = !self.cfg.reduced_motion,
             SettingAction::ToggleUltraLow => self.cfg.ultra_low_resource = !self.cfg.ultra_low_resource,
@@ -1706,7 +2377,7 @@ impl SettingsState {
                         (d.warnings_notifications_ms as i64 + delta_ms).clamp(1500, 12000) as u64;
                 }
             }
-            SettingAction::StepOpacity(d) => self.cfg.opacity = (self.cfg.opacity + d).clamp(0.5, 1.0),
+            SettingAction::StepOpacity(d) => self.cfg.opacity = (self.cfg.opacity + d).clamp(0.15, 1.0),
             SettingAction::StepOffsetY(d) => self.cfg.offset_y = (self.cfg.offset_y + d).clamp(0.0, 60.0),
             SettingAction::StepSpeed(d) => self.cfg.animation_speed = (self.cfg.animation_speed + d).clamp(0.5, 2.0),
             SettingAction::CycleMonitor => {
@@ -1741,6 +2412,14 @@ impl SettingsState {
                 self.studio_target_taskbar = is_tb;
                 self.render();
                 return;
+            }
+            SettingAction::StudioSetPattern(pat) => {
+                self.studio_pattern = pat;
+                self.render();
+                return;
+            }
+            SettingAction::ToggleDebugRawBackdrop => {
+                self.cfg.debug_show_raw_backdrop = !self.cfg.debug_show_raw_backdrop;
             }
             SettingAction::StudioSyncBoth => {
                 if self.studio_target_taskbar {
@@ -1800,6 +2479,8 @@ impl SettingsState {
                     6 => p.edge_thickness += d,
                     7 => p.shadow_intensity += d,
                     8 => p.corner_curvature += d,
+                    10 => p.specular_intensity += d,
+                    11 => p.foreground_opacity += d,
                     _ => p.animation_speed += d,
                 }
                 p.clamp();
@@ -1841,6 +2522,93 @@ impl SettingsState {
                     5 => w.clock = !w.clock,
                     _ => w.show_desktop = !w.show_desktop,
                 }
+            }
+            SettingAction::BridgeToggleEnabled => {
+                self.cfg.ai_bridge.enabled = !self.cfg.ai_bridge.enabled;
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::ToggleEnabled,
+                ));
+            }
+            SettingAction::BridgeToggleHttp => {
+                self.cfg.ai_bridge.http_enabled = !self.cfg.ai_bridge.http_enabled;
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::ToggleHttpEnabled,
+                ));
+            }
+            SettingAction::BridgeCopyClientConfig(client) => {
+                let cli_exe = self
+                    .bridge_snap
+                    .cli_path
+                    .as_deref()
+                    .unwrap_or("xflot-cli.exe");
+                let snippet = crate::bridge::generate_client_config_snippet(client, Some(cli_exe));
+                let _ = crate::modules::hub::clipboard::write_text_to_clipboard(&snippet);
+                self.bridge_status_banner = Some(format!("Copied {} MCP config to clipboard", client));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeSelectClient(idx) => {
+                self.selected_bridge_client_idx = idx;
+                self.render();
+                return;
+            }
+            SettingAction::BridgeGrantWorkspace(cid) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::GrantWorkspace(cid),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeTogglePerm(cid, perm) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::TogglePermission(cid, perm),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeRevokeClient(cid) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::RevokeClient(cid),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeDisconnectSession(ui_id) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::DisconnectSession(ui_id),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeToggleWidget(id) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::ToggleWidgetVisible(id),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeDeleteWidget(id) => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::DeleteWidget(id),
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::BridgeResetPerms => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::ResetAllPermissions,
+                ));
+                self.bridge_status_banner = Some("Reset all AI Bridge client permissions".to_string());
+                self.render();
+                return;
+            }
+            SettingAction::BridgeClearAudit => {
+                self.bus.push(crate::core::events::AppEvent::BridgeUiCommand(
+                    crate::core::events::BridgeUiAction::ClearAuditLog,
+                ));
+                self.bridge_status_banner = Some("Cleared AI Bridge audit log".to_string());
+                self.render();
+                return;
             }
             SettingAction::ResetDefaults => {
                 self.cfg = Config::default();
@@ -1919,8 +2687,9 @@ impl SettingsState {
                 return;
             }
         }
+        self.last_edit_at = Some(std::time::Instant::now());
         let _ = self.cfg.save();
-        self.bus.push(AppEvent::ConfigUpdated);
+        self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
         self.render();
     }
 }

@@ -12,6 +12,7 @@ pub enum ActivityKind {
     FileTray,
     Productivity,
     Notifications,
+    Agents,
     Notification,
     QuickControls,
 }
@@ -69,6 +70,11 @@ pub enum HitAction {
     HubRestoreDefault,
     HubToolAction(ToolId, u16, u64),
     CopyClipboard(usize),
+    AgentToggleSubView(bool),
+    AgentApprove(u64),
+    AgentReject(u64),
+    AgentDismiss(u64),
+    WidgetAction(u64, u32),
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +200,11 @@ pub struct TimerView {
     pub today_sessions: u32,
     pub today_focus_seconds: u64,
     pub dnd_enabled: bool,
+    pub active_routine_name: Option<String>,
+    pub active_stage_label: Option<String>,
+    pub routine_stage: Option<(usize, usize)>,
+    pub linked_task_id: Option<u64>,
+    pub linked_note_id: Option<u64>,
 }
 
 impl TimerView {
@@ -222,6 +233,11 @@ impl Default for TimerView {
             today_sessions: 0,
             today_focus_seconds: 0,
             dnd_enabled: false,
+            active_routine_name: None,
+            active_stage_label: None,
+            routine_stage: None,
+            linked_task_id: None,
+            linked_note_id: None,
         }
     }
 }

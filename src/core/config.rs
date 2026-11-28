@@ -883,11 +883,36 @@ impl Default for HubLayoutMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductivityToolPersistence {
+    Smart,
+    ResumeLast,
+    ReturnToHub,
+}
+
+impl Default for ProductivityToolPersistence {
+    fn default() -> Self {
+        Self::Smart
+    }
+}
+
+impl ProductivityToolPersistence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "Smart",
+            Self::ResumeLast => "Resume Last Tool",
+            Self::ReturnToHub => "Return to Hub",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubConfig {
     pub nav_display_mode: NavDisplayMode,
     pub layout_mode: HubLayoutMode,
+    pub tool_persistence: ProductivityToolPersistence,
     pub tool_order: Vec<ToolId>,
     pub disabled_tools: Vec<ToolId>,
     pub pinned_tools: Vec<ToolId>,
@@ -908,6 +933,7 @@ impl Default for HubConfig {
         Self {
             nav_display_mode: NavDisplayMode::IconsOnly,
             layout_mode: HubLayoutMode::Grid,
+            tool_persistence: ProductivityToolPersistence::Smart,
             tool_order: ToolId::default_order(),
             disabled_tools: Vec::new(),
             pinned_tools: vec![ToolId::Search, ToolId::Clipboard, ToolId::Notes, ToolId::Tasks],
@@ -1055,6 +1081,42 @@ pub struct Config {
     pub taskbar_glass: GlassAppearanceProfile,
     #[serde(default)]
     pub taskbar: TaskbarConfig,
+    #[serde(default)]
+    pub screenshot_visibility: ScreenshotVisibilityMode,
+    #[serde(default)]
+    pub ai_bridge: AiBridgeConfig,
+    #[serde(skip)]
+    pub debug_show_raw_backdrop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiBridgeConfig {
+    pub enabled: bool,
+    pub pipe_name: String,
+    pub http_enabled: bool,
+    pub http_port: u16,
+    pub stale_timeout_secs: u64,
+    pub completed_dismiss_secs: u64,
+    pub max_audit_entries: usize,
+    pub max_events: usize,
+    pub rate_limit_per_10s: u32,
+}
+
+impl Default for AiBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pipe_name: r"\\.\pipe\xflot_ai_bridge".to_string(),
+            http_enabled: false,
+            http_port: 49152,
+            stale_timeout_secs: 45,
+            completed_dismiss_secs: 8,
+            max_audit_entries: 200,
+            max_events: 256,
+            rate_limit_per_10s: 20,
+        }
+    }
 }
 
 impl Default for Config {
@@ -1070,7 +1132,7 @@ impl Default for Config {
             corner_curvature: 1.0,
             offset_x: 0.0,
             offset_y: 10.0,
-            opacity: 0.92,
+            opacity: 1.0,
             background_style: BackgroundStyle::LiquidGlass,
             accent_color: [79, 140, 255],
             font_size: 13.0,
@@ -1101,6 +1163,37 @@ impl Default for Config {
             island_glass: GlassAppearanceProfile::default_island(),
             taskbar_glass: GlassAppearanceProfile::default_taskbar(),
             taskbar: TaskbarConfig::default(),
+            screenshot_visibility: ScreenshotVisibilityMode::default(),
+            ai_bridge: AiBridgeConfig::default(),
+            debug_show_raw_backdrop: false,
+        }
+    }
+}
+
+/// Controls how Dynamic Island and Taskbar appear in Windows screenshots and recordings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ScreenshotVisibilityMode {
+    IncludeIsland,
+    HideIsland,
+    SmartCapture,
+}
+
+impl Default for ScreenshotVisibilityMode {
+    fn default() -> Self {
+        Self::IncludeIsland
+    }
+}
+
+impl ScreenshotVisibilityMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::IncludeIsland, Self::HideIsland, Self::SmartCapture]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IncludeIsland => "Include Island",
+            Self::HideIsland => "Hide Island",
+            Self::SmartCapture => "Smart Capture",
         }
     }
 }
@@ -1138,42 +1231,57 @@ impl GlassQualityMode {
 /// Built-in optical Liquid Glass material presets.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GlassMaterialPreset {
-    ClearGlass,
+    #[serde(alias = "ClearGlass")]
+    ClearLiquidGlass,
+    #[serde(alias = "AdaptiveGlass")]
+    AdaptiveLiquidGlass,
+    #[serde(alias = "DarkGlass")]
+    DarkLiquidGlass,
     FrostedGlass,
-    DarkGlass,
     CrystalGlass,
-    AdaptiveGlass,
-    ClassicAcrylic,
+    #[serde(alias = "ClassicAcrylic")]
+    NativeAcrylic,
+    PureBlack,
 }
 
 impl Default for GlassMaterialPreset {
     fn default() -> Self {
-        Self::AdaptiveGlass
+        Self::ClearLiquidGlass
     }
 }
 
 impl GlassMaterialPreset {
     pub fn all() -> &'static [Self] {
         &[
-            Self::ClearGlass,
+            Self::ClearLiquidGlass,
+            Self::AdaptiveLiquidGlass,
+            Self::DarkLiquidGlass,
             Self::FrostedGlass,
-            Self::DarkGlass,
             Self::CrystalGlass,
-            Self::AdaptiveGlass,
-            Self::ClassicAcrylic,
+            Self::NativeAcrylic,
+            Self::PureBlack,
         ]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ClearGlass => "Clear Glass",
-            Self::FrostedGlass => "Frosted Glass",
-            Self::DarkGlass => "Dark Glass",
-            Self::CrystalGlass => "Crystal Glass",
-            Self::AdaptiveGlass => "Adaptive Glass",
-            Self::ClassicAcrylic => "Classic Acrylic",
+            Self::ClearLiquidGlass => "Clear Liquid",
+            Self::AdaptiveLiquidGlass => "Adaptive",
+            Self::DarkLiquidGlass => "Dark Liquid",
+            Self::FrostedGlass => "Frosted",
+            Self::CrystalGlass => "Crystal",
+            Self::NativeAcrylic => "Acrylic",
+            Self::PureBlack => "Pure Black",
         }
     }
+}
+
+fn default_specular_intensity() -> f32 {
+    0.42
+}
+
+fn default_foreground_opacity() -> f32 {
+    1.0
 }
 
 /// Container silhouette geometry style for Island or Taskbar.
@@ -1214,10 +1322,14 @@ pub struct GlassAppearanceProfile {
     pub tint_color: [u8; 3],
     pub edge_thickness: f32,
     pub reflection_intensity: f32,
+    #[serde(default = "default_specular_intensity")]
+    pub specular_intensity: f32,
     pub chromatic_dispersion: f32,
     pub shadow_intensity: f32,
     pub corner_curvature: f32,
     pub animation_speed: f32,
+    #[serde(default = "default_foreground_opacity")]
+    pub foreground_opacity: f32,
     pub geometry_style: GeometryStyle,
     pub adaptive_contrast: bool,
 }
@@ -1229,47 +1341,51 @@ impl Default for GlassAppearanceProfile {
 }
 
 impl GlassAppearanceProfile {
-    /// Default Dynamic Island profile (deep adaptive notch glass with crisp refraction).
+    /// Default Dynamic Island profile (Clear Liquid Glass reference material).
     pub fn default_island() -> Self {
         let mut p = Self {
-            preset: GlassMaterialPreset::AdaptiveGlass,
-            blur_radius: 18.0,
-            refraction_intensity: 0.42,
-            transparency: 0.28,
-            tint_strength: 0.62,
-            tint_color: [16, 20, 30],
-            edge_thickness: 1.25,
-            reflection_intensity: 0.68,
+            preset: GlassMaterialPreset::ClearLiquidGlass,
+            blur_radius: 5.0,
+            refraction_intensity: 0.56,
+            transparency: 0.86,
+            tint_strength: 0.07,
+            tint_color: [238, 246, 255],
+            edge_thickness: 1.0,
+            reflection_intensity: 0.54,
+            specular_intensity: 0.42,
             chromatic_dispersion: 0.14,
-            shadow_intensity: 0.48,
-            corner_curvature: 24.0,
+            shadow_intensity: 0.22,
+            corner_curvature: 22.0,
             animation_speed: 1.0,
+            foreground_opacity: 1.0,
             geometry_style: GeometryStyle::EdgeConnected,
             adaptive_contrast: true,
         };
-        p.apply_preset(GlassMaterialPreset::AdaptiveGlass);
+        p.apply_preset(GlassMaterialPreset::ClearLiquidGlass);
         p
     }
 
-    /// Default Liquid Glass Taskbar profile (bright floating crystal/frost dock glass).
+    /// Default Liquid Glass Taskbar profile (Clear Floating Optical Dock glass).
     pub fn default_taskbar() -> Self {
         let mut p = Self {
-            preset: GlassMaterialPreset::CrystalGlass,
-            blur_radius: 20.0,
+            preset: GlassMaterialPreset::ClearLiquidGlass,
+            blur_radius: 5.0,
             refraction_intensity: 0.56,
-            transparency: 0.58,
-            tint_strength: 0.26,
-            tint_color: [224, 236, 252],
-            edge_thickness: 1.2,
-            reflection_intensity: 0.78,
-            chromatic_dispersion: 0.18,
-            shadow_intensity: 0.40,
+            transparency: 0.86,
+            tint_strength: 0.07,
+            tint_color: [238, 246, 255],
+            edge_thickness: 1.0,
+            reflection_intensity: 0.54,
+            specular_intensity: 0.42,
+            chromatic_dispersion: 0.14,
+            shadow_intensity: 0.22,
             corner_curvature: 22.0,
             animation_speed: 1.0,
+            foreground_opacity: 1.0,
             geometry_style: GeometryStyle::Floating,
             adaptive_contrast: true,
         };
-        p.apply_preset(GlassMaterialPreset::CrystalGlass);
+        p.apply_preset(GlassMaterialPreset::ClearLiquidGlass);
         p
     }
 
@@ -1277,82 +1393,109 @@ impl GlassAppearanceProfile {
     pub fn apply_preset(&mut self, preset: GlassMaterialPreset) {
         self.preset = preset;
         match preset {
-            GlassMaterialPreset::ClearGlass => {
-                self.blur_radius = 10.0;
-                self.refraction_intensity = 0.62;
-                self.transparency = 0.72;
-                self.tint_strength = 0.16;
-                self.tint_color = [232, 240, 255];
-                self.edge_thickness = 1.2;
-                self.reflection_intensity = 0.82;
+            GlassMaterialPreset::ClearLiquidGlass => {
+                self.blur_radius = 5.0;
+                self.refraction_intensity = 0.56;
+                self.transparency = 0.86;
+                self.tint_strength = 0.07;
+                self.tint_color = [238, 246, 255];
+                self.edge_thickness = 1.0;
+                self.reflection_intensity = 0.54;
+                self.specular_intensity = 0.42;
                 self.chromatic_dispersion = 0.14;
-                self.shadow_intensity = 0.34;
+                self.shadow_intensity = 0.22;
                 self.corner_curvature = 22.0;
+                self.foreground_opacity = 1.0;
+                self.adaptive_contrast = true;
+            }
+            GlassMaterialPreset::AdaptiveLiquidGlass => {
+                self.blur_radius = 10.0;
+                self.refraction_intensity = 0.50;
+                self.transparency = 0.74;
+                self.tint_strength = 0.16;
+                self.tint_color = [24, 30, 44];
+                self.edge_thickness = 1.1;
+                self.reflection_intensity = 0.58;
+                self.specular_intensity = 0.46;
+                self.chromatic_dispersion = 0.12;
+                self.shadow_intensity = 0.28;
+                self.corner_curvature = 24.0;
+                self.foreground_opacity = 1.0;
+                self.adaptive_contrast = true;
+            }
+            GlassMaterialPreset::DarkLiquidGlass => {
+                self.blur_radius = 14.0;
+                self.refraction_intensity = 0.42;
+                self.transparency = 0.48;
+                self.tint_strength = 0.46;
+                self.tint_color = [10, 13, 20];
+                self.edge_thickness = 1.0;
+                self.reflection_intensity = 0.46;
+                self.specular_intensity = 0.34;
+                self.chromatic_dispersion = 0.08;
+                self.shadow_intensity = 0.40;
+                self.corner_curvature = 24.0;
+                self.foreground_opacity = 1.0;
                 self.adaptive_contrast = true;
             }
             GlassMaterialPreset::FrostedGlass => {
-                self.blur_radius = 26.0;
-                self.refraction_intensity = 0.34;
-                self.transparency = 0.44;
-                self.tint_strength = 0.42;
-                self.tint_color = [214, 224, 240];
-                self.edge_thickness = 1.15;
-                self.reflection_intensity = 0.58;
-                self.chromatic_dispersion = 0.08;
-                self.shadow_intensity = 0.42;
+                self.blur_radius = 28.0;
+                self.refraction_intensity = 0.18;
+                self.transparency = 0.58;
+                self.tint_strength = 0.26;
+                self.tint_color = [216, 226, 242];
+                self.edge_thickness = 1.0;
+                self.reflection_intensity = 0.36;
+                self.specular_intensity = 0.20;
+                self.chromatic_dispersion = 0.03;
+                self.shadow_intensity = 0.30;
                 self.corner_curvature = 24.0;
-                self.adaptive_contrast = true;
-            }
-            GlassMaterialPreset::DarkGlass => {
-                self.blur_radius = 20.0;
-                self.refraction_intensity = 0.38;
-                self.transparency = 0.24;
-                self.tint_strength = 0.72;
-                self.tint_color = [14, 17, 24];
-                self.edge_thickness = 1.1;
-                self.reflection_intensity = 0.52;
-                self.chromatic_dispersion = 0.10;
-                self.shadow_intensity = 0.56;
-                self.corner_curvature = 24.0;
+                self.foreground_opacity = 1.0;
                 self.adaptive_contrast = true;
             }
             GlassMaterialPreset::CrystalGlass => {
-                self.blur_radius = 14.0;
-                self.refraction_intensity = 0.68;
-                self.transparency = 0.62;
-                self.tint_strength = 0.22;
-                self.tint_color = [226, 238, 255];
-                self.edge_thickness = 1.35;
-                self.reflection_intensity = 0.88;
-                self.chromatic_dispersion = 0.26;
-                self.shadow_intensity = 0.38;
-                self.corner_curvature = 22.0;
-                self.adaptive_contrast = true;
-            }
-            GlassMaterialPreset::AdaptiveGlass => {
-                self.blur_radius = 18.0;
-                self.refraction_intensity = 0.46;
-                self.transparency = 0.34;
-                self.tint_strength = 0.54;
-                self.tint_color = [22, 27, 38];
+                self.blur_radius = 3.0;
+                self.refraction_intensity = 0.74;
+                self.transparency = 0.88;
+                self.tint_strength = 0.06;
+                self.tint_color = [228, 242, 255];
                 self.edge_thickness = 1.25;
-                self.reflection_intensity = 0.70;
-                self.chromatic_dispersion = 0.14;
-                self.shadow_intensity = 0.46;
-                self.corner_curvature = 24.0;
+                self.reflection_intensity = 0.68;
+                self.specular_intensity = 0.56;
+                self.chromatic_dispersion = 0.26;
+                self.shadow_intensity = 0.24;
+                self.corner_curvature = 22.0;
+                self.foreground_opacity = 1.0;
                 self.adaptive_contrast = true;
             }
-            GlassMaterialPreset::ClassicAcrylic => {
-                self.blur_radius = 24.0;
-                self.refraction_intensity = 0.08;
-                self.transparency = 0.36;
-                self.tint_strength = 0.58;
-                self.tint_color = [32, 36, 44];
-                self.edge_thickness = 1.0;
-                self.reflection_intensity = 0.34;
+            GlassMaterialPreset::NativeAcrylic => {
+                self.blur_radius = 22.0;
+                self.refraction_intensity = 0.04;
+                self.transparency = 0.48;
+                self.tint_strength = 0.50;
+                self.tint_color = [28, 32, 42];
+                self.edge_thickness = 0.9;
+                self.reflection_intensity = 0.24;
+                self.specular_intensity = 0.12;
                 self.chromatic_dispersion = 0.0;
-                self.shadow_intensity = 0.44;
+                self.shadow_intensity = 0.34;
                 self.corner_curvature = 20.0;
+                self.foreground_opacity = 1.0;
+                self.adaptive_contrast = false;
+            }
+            GlassMaterialPreset::PureBlack => {
+                self.blur_radius = 0.0;
+                self.refraction_intensity = 0.0;
+                self.transparency = 0.05;
+                self.tint_strength = 1.0;
+                self.tint_color = [5, 6, 8];
+                self.edge_thickness = 0.8;
+                self.reflection_intensity = 0.10;
+                self.specular_intensity = 0.04;
+                self.chromatic_dispersion = 0.0;
+                self.shadow_intensity = 0.42;
+                self.corner_curvature = 24.0;
+                self.foreground_opacity = 1.0;
                 self.adaptive_contrast = false;
             }
         }
@@ -1366,10 +1509,12 @@ impl GlassAppearanceProfile {
         self.tint_strength = self.tint_strength.clamp(0.0, 1.0);
         self.edge_thickness = self.edge_thickness.clamp(0.5, 3.5);
         self.reflection_intensity = self.reflection_intensity.clamp(0.0, 1.0);
+        self.specular_intensity = self.specular_intensity.clamp(0.0, 1.0);
         self.chromatic_dispersion = self.chromatic_dispersion.clamp(0.0, 1.0);
         self.shadow_intensity = self.shadow_intensity.clamp(0.0, 1.0);
         self.corner_curvature = self.corner_curvature.clamp(8.0, 38.0);
         self.animation_speed = self.animation_speed.clamp(0.4, 2.2);
+        self.foreground_opacity = self.foreground_opacity.clamp(0.25, 1.0);
     }
 }
 
@@ -1563,7 +1708,7 @@ mod tests {
         assert!((island.animation_speed - 1.4).abs() < 1e-4);
         assert!(island.chromatic_dispersion > 0.2);
 
-        island.apply_preset(GlassMaterialPreset::ClassicAcrylic);
+        island.apply_preset(GlassMaterialPreset::NativeAcrylic);
         assert!((island.chromatic_dispersion - 0.0).abs() < 1e-4);
         assert!(!island.adaptive_contrast);
     }
@@ -1572,8 +1717,8 @@ mod tests {
     fn separate_island_and_taskbar_profiles_survive_toml_roundtrip() {
         let mut cfg = Config::default();
         cfg.glass_quality = GlassQualityMode::Ultra;
-        cfg.island_glass.apply_preset(GlassMaterialPreset::DarkGlass);
-        cfg.taskbar_glass.apply_preset(GlassMaterialPreset::ClearGlass);
+        cfg.island_glass.apply_preset(GlassMaterialPreset::DarkLiquidGlass);
+        cfg.taskbar_glass.apply_preset(GlassMaterialPreset::ClearLiquidGlass);
         cfg.taskbar_glass.geometry_style = GeometryStyle::EdgeConnected;
         cfg.taskbar.mode = TaskbarOperatingMode::Companion;
         cfg.taskbar.visibility = TaskbarVisibilityMode::IntelligentHide;
@@ -1581,10 +1726,11 @@ mod tests {
         let encoded = toml::to_string(&cfg).expect("serialize config");
         let decoded: Config = toml::from_str(&encoded).expect("deserialize config");
         assert_eq!(decoded.glass_quality, GlassQualityMode::Ultra);
-        assert_eq!(decoded.island_glass.preset, GlassMaterialPreset::DarkGlass);
-        assert_eq!(decoded.taskbar_glass.preset, GlassMaterialPreset::ClearGlass);
+        assert_eq!(decoded.island_glass.preset, GlassMaterialPreset::DarkLiquidGlass);
+        assert_eq!(decoded.taskbar_glass.preset, GlassMaterialPreset::ClearLiquidGlass);
         assert_eq!(decoded.taskbar_glass.geometry_style, GeometryStyle::EdgeConnected);
         assert_eq!(decoded.taskbar.mode, TaskbarOperatingMode::Companion);
+        assert_eq!(GlassMaterialPreset::all().len(), 7);
     }
 }
 
@@ -1638,22 +1784,27 @@ impl Config {
                 self.reduced_motion = false;
                 self.ultra_low_resource = false;
                 self.accent_color = [255, 255, 255];
+                self.island_glass.apply_preset(GlassMaterialPreset::PureBlack);
             }
             Preset::LiquidGlass => {
                 self.background_style = BackgroundStyle::LiquidGlass;
-                self.opacity = 0.90;
+                self.opacity = 1.0;
                 self.animation_intensity = 1.05;
                 self.reduced_motion = false;
                 self.ultra_low_resource = false;
                 self.accent_color = [79, 140, 255];
+                self.island_glass.apply_preset(GlassMaterialPreset::ClearLiquidGlass);
+                self.taskbar_glass.apply_preset(GlassMaterialPreset::ClearLiquidGlass);
             }
             Preset::SpatialGlass => {
                 self.background_style = BackgroundStyle::SpatialGlass;
-                self.opacity = 0.84;
+                self.opacity = 1.0;
                 self.animation_intensity = 1.15;
                 self.reduced_motion = false;
                 self.ultra_low_resource = false;
                 self.accent_color = [110, 175, 255];
+                self.island_glass.apply_preset(GlassMaterialPreset::CrystalGlass);
+                self.taskbar_glass.apply_preset(GlassMaterialPreset::CrystalGlass);
             }
             Preset::Minimal => {
                 self.background_style = BackgroundStyle::PureBlack;
@@ -1684,6 +1835,25 @@ impl Config {
                 self.modules.clipboard_history = false;
                 self.modules.file_tray = false;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_visibility_defaults_to_include_island_and_roundtrips() {
+        let cfg = Config::default();
+        assert_eq!(cfg.screenshot_visibility, ScreenshotVisibilityMode::IncludeIsland);
+
+        for mode in ScreenshotVisibilityMode::all() {
+            let mut c = Config::default();
+            c.screenshot_visibility = *mode;
+            let raw = toml::to_string(&c).unwrap();
+            let parsed: Config = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.screenshot_visibility, *mode);
         }
     }
 }

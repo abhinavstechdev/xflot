@@ -1,0 +1,12 @@
+=== xflot Screenshot Component-Isolation Diagnostic ===
+baseline_all_enabled: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+live_glass_telemetry: backend="D3D11 + HLSL Static Fallback (No Live Backdrop)" adapter="NVIDIA GeForce RTX 4050 Laptop GPU" capture="Invalid / No Live Backdrop" refraction="Fallback Active (Static Tint Only)" res=0x0 fallback=true reason="NVIDIA GeForce RTX 4050 Laptop GPU: DuplicateOutput HRESULT(0x887A0004) [NVIDIA GeForce RTX 4050 Laptop GPU(outputs=1), AMD Radeon 740M Graphics(outputs=0)]"
+disable_liquid_glass_backdrop: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_dxgi_duplication: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_custom_taskbar: island_aff_ok=true island_aff=0 tb_aff=None topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_global_hotkeys: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_always_on_top: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=false rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_screenshot_module: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_edge_peek: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_capture_exclusion_flags: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true
+disable_transparent_overlay: island_aff_ok=true island_aff=0 tb_aff=Some(0) topmost=true rgn_type=GDI_REGION_TYPE(3) vk_snapshot_free=true

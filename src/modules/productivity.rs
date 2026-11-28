@@ -20,6 +20,76 @@ pub struct FocusSessionRecord {
     pub mode: TimerMode,
     pub duration_seconds: u64,
     pub completed_epoch_secs: u64,
+    #[serde(default)]
+    pub stage_label: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<u64>,
+    #[serde(default)]
+    pub note_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FocusPreset {
+    pub id: String,
+    pub name: String,
+    pub focus_minutes: u32,
+    pub short_break_minutes: u32,
+    pub long_break_minutes: u32,
+    pub sessions_per_cycle: u32,
+    pub daily_goal_minutes: u32,
+    pub auto_start_breaks: bool,
+    pub enable_dnd: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoutineStage {
+    pub label: String,
+    pub mode: TimerMode,
+    pub duration_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FocusRoutine {
+    pub id: String,
+    pub name: String,
+    pub stages: Vec<RoutineStage>,
+    #[serde(default)]
+    pub task_id: Option<u64>,
+    #[serde(default)]
+    pub note_id: Option<u64>,
+    #[serde(default = "default_true_bool")]
+    pub auto_advance: bool,
+    #[serde(default)]
+    pub enable_dnd: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveRoutineState {
+    pub routine_id: String,
+    pub routine_name: String,
+    pub stage_index: usize,
+    pub stages: Vec<RoutineStage>,
+    pub task_id: Option<u64>,
+    pub note_id: Option<u64>,
+    pub auto_advance: bool,
+    pub enable_dnd: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FocusStatistics {
+    pub stats_date: String,
+    pub today_sessions: u32,
+    pub today_focus_seconds: u64,
+    pub daily_goal_minutes: u32,
+    pub daily_goal_progress_pct: f32,
+    pub completed_in_cycle: u32,
+    pub total_history_sessions: usize,
+    pub total_history_focus_seconds: u64,
+    pub history: Vec<FocusSessionRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +105,11 @@ struct PersistedFocusState {
     today_sessions: u32,
     today_focus_seconds: u64,
     history: Vec<FocusSessionRecord>,
+    presets: Vec<FocusPreset>,
+    routines: Vec<FocusRoutine>,
+    active_routine: Option<ActiveRoutineState>,
+    linked_task_id: Option<u64>,
+    linked_note_id: Option<u64>,
 }
 
 impl Default for PersistedFocusState {
@@ -50,6 +125,34 @@ impl Default for PersistedFocusState {
             today_sessions: 0,
             today_focus_seconds: 0,
             history: Vec::new(),
+            presets: vec![
+                FocusPreset {
+                    id: "classic".into(),
+                    name: "Classic Pomodoro".into(),
+                    focus_minutes: 25,
+                    short_break_minutes: 5,
+                    long_break_minutes: 15,
+                    sessions_per_cycle: 4,
+                    daily_goal_minutes: 100,
+                    auto_start_breaks: true,
+                    enable_dnd: false,
+                },
+                FocusPreset {
+                    id: "deep_work".into(),
+                    name: "Deep Work 50/10".into(),
+                    focus_minutes: 50,
+                    short_break_minutes: 10,
+                    long_break_minutes: 25,
+                    sessions_per_cycle: 3,
+                    daily_goal_minutes: 150,
+                    auto_start_breaks: true,
+                    enable_dnd: true,
+                },
+            ],
+            routines: Vec::new(),
+            active_routine: None,
+            linked_task_id: None,
+            linked_note_id: None,
         }
     }
 }
@@ -252,12 +355,17 @@ impl FocusEngine {
     }
 
     pub fn dnd_active(&self, cfg: &Config) -> bool {
-        let enabled = self.dnd_override.unwrap_or(cfg.focus.enable_dnd_during_focus);
+        let enabled = self
+            .dnd_override
+            .or_else(|| self.state.active_routine.as_ref().map(|r| r.enable_dnd))
+            .unwrap_or(cfg.focus.enable_dnd_during_focus);
         enabled && self.state.state == TimerState::Running && self.state.mode == TimerMode::Focus
     }
 
     pub fn dnd_configured(&self, cfg: &Config) -> bool {
-        self.dnd_override.unwrap_or(cfg.focus.enable_dnd_during_focus)
+        self.dnd_override
+            .or_else(|| self.state.active_routine.as_ref().map(|r| r.enable_dnd))
+            .unwrap_or(cfg.focus.enable_dnd_during_focus)
     }
 
     pub fn sync_to_view(&mut self, view: &mut TimerView, cfg: &Config) {
@@ -271,7 +379,265 @@ impl FocusEngine {
         view.today_sessions = self.state.today_sessions;
         view.today_focus_seconds = self.state.today_focus_seconds;
         view.dnd_enabled = self.dnd_configured(cfg);
+        if let Some(ref rt) = self.state.active_routine {
+            view.active_routine_name = Some(rt.routine_name.clone());
+            view.active_stage_label = rt.stages.get(rt.stage_index).map(|s| s.label.clone());
+            view.routine_stage = Some((rt.stage_index + 1, rt.stages.len()));
+            view.linked_task_id = rt.task_id.or(self.state.linked_task_id);
+            view.linked_note_id = rt.note_id.or(self.state.linked_note_id);
+        } else {
+            view.active_routine_name = None;
+            view.active_stage_label = None;
+            view.routine_stage = None;
+            view.linked_task_id = self.state.linked_task_id;
+            view.linked_note_id = self.state.linked_note_id;
+        }
         self.dnd_guard.sync(self.dnd_active(cfg));
+    }
+
+    pub fn presets(&self) -> &[FocusPreset] {
+        &self.state.presets
+    }
+
+    pub fn routines(&self) -> &[FocusRoutine] {
+        &self.state.routines
+    }
+
+    pub fn active_routine(&self) -> Option<&ActiveRoutineState> {
+        self.state.active_routine.as_ref()
+    }
+
+    pub fn create_preset(&mut self, mut preset: FocusPreset) -> Result<FocusPreset, &'static str> {
+        preset.name = preset.name.trim().to_string();
+        if preset.name.is_empty() {
+            return Err("empty_preset_name");
+        }
+        if preset.id.trim().is_empty() {
+            preset.id = slugify_id(&preset.name, self.state.presets.len() + 1);
+        }
+        if self.state.presets.iter().any(|p| p.id == preset.id) {
+            return Err("preset_already_exists");
+        }
+        preset.focus_minutes = preset.focus_minutes.clamp(1, 180);
+        preset.short_break_minutes = preset.short_break_minutes.clamp(1, 60);
+        preset.long_break_minutes = preset.long_break_minutes.clamp(1, 90);
+        preset.sessions_per_cycle = preset.sessions_per_cycle.clamp(1, 12);
+        preset.daily_goal_minutes = preset.daily_goal_minutes.clamp(5, 720);
+        self.state.presets.push(preset.clone());
+        self.save();
+        Ok(preset)
+    }
+
+    pub fn update_preset(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        focus_minutes: Option<u32>,
+        short_break_minutes: Option<u32>,
+        long_break_minutes: Option<u32>,
+        sessions_per_cycle: Option<u32>,
+        daily_goal_minutes: Option<u32>,
+        auto_start_breaks: Option<bool>,
+        enable_dnd: Option<bool>,
+    ) -> Result<FocusPreset, &'static str> {
+        let Some(p) = self.state.presets.iter_mut().find(|p| p.id == id || p.name.eq_ignore_ascii_case(id)) else {
+            return Err("preset_not_found");
+        };
+        if let Some(n) = name {
+            let tr = n.trim();
+            if !tr.is_empty() {
+                p.name = tr.to_string();
+            }
+        }
+        if let Some(v) = focus_minutes {
+            p.focus_minutes = v.clamp(1, 180);
+        }
+        if let Some(v) = short_break_minutes {
+            p.short_break_minutes = v.clamp(1, 60);
+        }
+        if let Some(v) = long_break_minutes {
+            p.long_break_minutes = v.clamp(1, 90);
+        }
+        if let Some(v) = sessions_per_cycle {
+            p.sessions_per_cycle = v.clamp(1, 12);
+        }
+        if let Some(v) = daily_goal_minutes {
+            p.daily_goal_minutes = v.clamp(5, 720);
+        }
+        if let Some(v) = auto_start_breaks {
+            p.auto_start_breaks = v;
+        }
+        if let Some(v) = enable_dnd {
+            p.enable_dnd = v;
+        }
+        let cloned = p.clone();
+        self.save();
+        Ok(cloned)
+    }
+
+    pub fn find_preset(&self, id_or_name: &str) -> Option<FocusPreset> {
+        self.state
+            .presets
+            .iter()
+            .find(|p| p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name))
+            .cloned()
+    }
+
+    pub fn create_routine(&mut self, mut routine: FocusRoutine) -> Result<FocusRoutine, &'static str> {
+        routine.name = routine.name.trim().to_string();
+        if routine.name.is_empty() {
+            return Err("empty_routine_name");
+        }
+        if routine.stages.is_empty() || routine.stages.len() > 24 {
+            return Err("invalid_stages_count");
+        }
+        for s in &mut routine.stages {
+            s.label = s.label.trim().to_string();
+            if s.label.is_empty() {
+                s.label = s.mode.label().to_string();
+            }
+            s.duration_minutes = s.duration_minutes.clamp(1, 180);
+        }
+        if routine.id.trim().is_empty() {
+            routine.id = slugify_id(&routine.name, self.state.routines.len() + 1);
+        }
+        self.state.routines.retain(|r| r.id != routine.id);
+        self.state.routines.push(routine.clone());
+        self.save();
+        Ok(routine)
+    }
+
+    pub fn start_custom(
+        &mut self,
+        mode: TimerMode,
+        duration_minutes: Option<u32>,
+        task_id: Option<u64>,
+        note_id: Option<u64>,
+        cfg: &Config,
+        view: &mut TimerView,
+    ) {
+        self.ensure_today();
+        self.paused_for_sleep = false;
+        self.completion_expires_at = None;
+        self.pending_next_mode = None;
+        self.state.active_routine = None;
+        self.state.linked_task_id = task_id;
+        self.state.linked_note_id = note_id;
+        self.state.mode = mode;
+
+        let secs = duration_minutes
+            .map(|m| m.clamp(1, 180) as u64 * 60)
+            .unwrap_or_else(|| duration_for_mode(mode, &cfg.focus));
+        let now_mono = Instant::now();
+        let now_wall = now_epoch_secs();
+        self.state.total_seconds = secs;
+        self.state.remaining_seconds = secs;
+        self.base_remaining_ms = secs * 1000;
+        self.last_tick_wall_secs = now_wall;
+        self.started_at = Some(now_mono);
+        self.state.state = TimerState::Running;
+        self.state.end_epoch_secs = Some(now_wall + secs);
+        self.sync_to_view(view, cfg);
+        self.save();
+    }
+
+    pub fn start_routine(
+        &mut self,
+        routine_id: &str,
+        cfg: &Config,
+        view: &mut TimerView,
+    ) -> Result<ActiveRoutineState, &'static str> {
+        let Some(routine) = self
+            .state
+            .routines
+            .iter()
+            .find(|r| r.id == routine_id || r.name.eq_ignore_ascii_case(routine_id))
+            .cloned()
+        else {
+            return Err("routine_not_found");
+        };
+        let Some(first) = routine.stages.first().cloned() else {
+            return Err("empty_routine");
+        };
+        self.ensure_today();
+        self.paused_for_sleep = false;
+        self.completion_expires_at = None;
+        self.pending_next_mode = None;
+        let active = ActiveRoutineState {
+            routine_id: routine.id.clone(),
+            routine_name: routine.name.clone(),
+            stage_index: 0,
+            stages: routine.stages.clone(),
+            task_id: routine.task_id,
+            note_id: routine.note_id,
+            auto_advance: routine.auto_advance,
+            enable_dnd: routine.enable_dnd,
+        };
+        self.state.active_routine = Some(active.clone());
+        self.state.linked_task_id = routine.task_id;
+        self.state.linked_note_id = routine.note_id;
+        self.state.mode = first.mode;
+
+        let secs = first.duration_minutes.clamp(1, 180) as u64 * 60;
+        let now_mono = Instant::now();
+        let now_wall = now_epoch_secs();
+        self.state.total_seconds = secs;
+        self.state.remaining_seconds = secs;
+        self.base_remaining_ms = secs * 1000;
+        self.last_tick_wall_secs = now_wall;
+        self.started_at = Some(now_mono);
+        self.state.state = TimerState::Running;
+        self.state.end_epoch_secs = Some(now_wall + secs);
+        self.sync_to_view(view, cfg);
+        self.save();
+        Ok(active)
+    }
+
+    pub fn pause(&mut self, cfg: &Config, view: &mut TimerView) -> bool {
+        if self.state.state != TimerState::Running {
+            return false;
+        }
+        self.toggle(cfg, view);
+        true
+    }
+
+    pub fn resume(&mut self, cfg: &Config, view: &mut TimerView) -> bool {
+        if self.state.state != TimerState::Paused {
+            return false;
+        }
+        self.toggle(cfg, view);
+        true
+    }
+
+    pub fn stop(&mut self, cfg: &Config, view: &mut TimerView) {
+        self.state.active_routine = None;
+        self.state.linked_task_id = None;
+        self.state.linked_note_id = None;
+        self.reset(cfg, view);
+    }
+
+    pub fn statistics(&mut self, cfg: &Config) -> FocusStatistics {
+        self.ensure_today();
+        let goal = cfg.focus.daily_goal_minutes.max(1);
+        let pct = ((self.state.today_focus_seconds as f32 / 60.0) / goal as f32 * 100.0).clamp(0.0, 999.0);
+        let total_hist_secs: u64 = self
+            .state
+            .history
+            .iter()
+            .filter(|h| h.mode == TimerMode::Focus)
+            .map(|h| h.duration_seconds)
+            .sum();
+        FocusStatistics {
+            stats_date: self.state.stats_date.clone(),
+            today_sessions: self.state.today_sessions,
+            today_focus_seconds: self.state.today_focus_seconds,
+            daily_goal_minutes: goal,
+            daily_goal_progress_pct: pct,
+            completed_in_cycle: self.state.completed_in_cycle,
+            total_history_sessions: self.state.history.len(),
+            total_history_focus_seconds: total_hist_secs,
+            history: self.state.history.clone(),
+        }
     }
 
     /// Starts, pauses, or resumes the countdown cleanly using the explicit state machine.
@@ -336,6 +702,7 @@ impl FocusEngine {
         self.state.end_epoch_secs = None;
         self.completion_expires_at = None;
         self.pending_next_mode = None;
+        self.state.active_routine = None;
 
         // Explicitly pass through CANCELLED if an active session was running/paused before settling to IDLE.
         if matches!(self.state.state, TimerState::Running | TimerState::Paused) {
@@ -528,6 +895,75 @@ impl FocusEngine {
         if rem_ms == 0 {
             let finished_mode = self.state.mode;
             let finished_secs = self.state.total_seconds;
+
+            if let Some(mut rt) = self.state.active_routine.take() {
+                let stage_lbl = rt.stages.get(rt.stage_index).map(|s| s.label.clone());
+                Self::record_completion_stats_with_meta(
+                    &mut self.state,
+                    finished_mode,
+                    finished_secs,
+                    cfg,
+                    stage_lbl,
+                    rt.task_id,
+                    rt.note_id,
+                );
+                let next_idx = rt.stage_index + 1;
+                if next_idx < rt.stages.len() {
+                    rt.stage_index = next_idx;
+                    let next_stage = rt.stages[next_idx].clone();
+                    let next_secs = next_stage.duration_minutes.clamp(1, 180) as u64 * 60;
+                    self.state.mode = next_stage.mode;
+                    self.state.total_seconds = next_secs;
+                    self.state.remaining_seconds = next_secs;
+                    self.base_remaining_ms = next_secs * 1000;
+                    self.state.active_routine = Some(rt.clone());
+                    if rt.auto_advance {
+                        self.state.state = TimerState::Running;
+                        self.started_at = Some(now_mono);
+                        self.state.end_epoch_secs = Some(now_wall + next_secs);
+                        self.pending_next_mode = None;
+                        self.completion_expires_at = None;
+                    } else {
+                        self.state.state = TimerState::Completed;
+                        self.started_at = None;
+                        self.state.end_epoch_secs = None;
+                        self.pending_next_mode = Some(next_stage.mode);
+                        self.completion_expires_at =
+                            Some(now_mono + Duration::from_secs(COMPLETION_DISPLAY_SECS));
+                    }
+                    self.sync_to_view(view, cfg);
+                    self.save();
+                    out.second_changed = true;
+                    out.completion = Some(FocusCompletion {
+                        finished_mode,
+                        finished_seconds: finished_secs,
+                        next_mode: next_stage.mode,
+                        next_auto_started: rt.auto_advance,
+                    });
+                    return out;
+                } else {
+                    // Routine finished completely
+                    self.state.state = TimerState::Completed;
+                    self.state.remaining_seconds = 0;
+                    self.started_at = None;
+                    self.base_remaining_ms = 0;
+                    self.state.end_epoch_secs = None;
+                    self.pending_next_mode = Some(TimerMode::Focus);
+                    self.completion_expires_at =
+                        Some(now_mono + Duration::from_secs(COMPLETION_DISPLAY_SECS));
+                    self.sync_to_view(view, cfg);
+                    self.save();
+                    out.second_changed = true;
+                    out.completion = Some(FocusCompletion {
+                        finished_mode,
+                        finished_seconds: finished_secs,
+                        next_mode: TimerMode::Focus,
+                        next_auto_started: false,
+                    });
+                    return out;
+                }
+            }
+
             let auto_start = finished_mode == TimerMode::Focus && cfg.focus.auto_start_breaks;
             let next_mode = Self::record_completion_stats(
                 &mut self.state,
@@ -625,6 +1061,28 @@ impl FocusEngine {
         finished_secs: u64,
         cfg: &Config,
     ) -> TimerMode {
+        let task_id = state.linked_task_id;
+        let note_id = state.linked_note_id;
+        Self::record_completion_stats_with_meta(
+            state,
+            finished_mode,
+            finished_secs,
+            cfg,
+            None,
+            task_id,
+            note_id,
+        )
+    }
+
+    fn record_completion_stats_with_meta(
+        state: &mut PersistedFocusState,
+        finished_mode: TimerMode,
+        finished_secs: u64,
+        cfg: &Config,
+        stage_label: Option<String>,
+        task_id: Option<u64>,
+        note_id: Option<u64>,
+    ) -> TimerMode {
         let today = local_date_key();
         if state.stats_date != today {
             state.stats_date = today.clone();
@@ -643,6 +1101,9 @@ impl FocusEngine {
             mode: finished_mode,
             duration_seconds: finished_secs,
             completed_epoch_secs: now_epoch_secs(),
+            stage_label,
+            task_id,
+            note_id,
         });
         if state.history.len() > MAX_HISTORY_RECORDS {
             let trim = state.history.len() - MAX_HISTORY_RECORDS;
@@ -674,6 +1135,25 @@ pub fn duration_for_mode(mode: TimerMode, focus: &FocusConfig) -> u64 {
         TimerMode::LongBreak => focus.long_break_minutes.clamp(1, 60),
     };
     mins as u64 * 60
+}
+
+fn slugify_id(name: &str, idx: usize) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        format!("item_{}", idx)
+    } else {
+        trimmed
+    }
 }
 
 fn now_epoch_secs() -> u64 {

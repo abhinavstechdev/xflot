@@ -463,6 +463,7 @@ impl Painter {
 
         let ctx = &dev.d2d_context;
         let alpha_mul = anim.opacity.value.clamp(0.0, 1.0);
+        let glass_shell_alpha = alpha_mul * cfg.opacity.clamp(0.15, 1.0);
 
         let show_ambient = (activity.media.active
             || activity.timer.is_compact_active()
@@ -476,7 +477,10 @@ impl Painter {
             );
 
         let mut glass_bmp: Option<ID2D1Bitmap> = None;
-        if cfg.background_style != BackgroundStyle::PureBlack && !cfg.ultra_low_resource {
+        let skip_optical = cfg.background_style == BackgroundStyle::PureBlack
+            || cfg.island_glass.preset == crate::core::config::GlassMaterialPreset::PureBlack
+            || cfg.ultra_low_resource;
+        if !skip_optical {
             if let Some((engine, origin_px, tier)) = glass.as_mut() {
                 let edge_mode = if matches!(anim.state, IslandState::Peek) || anim.peek_t.value > 0.5 {
                     if matches!(cfg.island_glass.geometry_style, crate::core::config::GeometryStyle::EdgeConnected) {
@@ -487,12 +491,23 @@ impl Painter {
                 } else {
                     LiquidGlassEngine::resolve_island_edge_mode(&cfg.island_glass, main_rect.y)
                 };
+                let amb_alpha = if !show_ambient {
+                    0.0
+                } else if matches!(
+                    cfg.island_glass.preset,
+                    crate::core::config::GlassMaterialPreset::ClearLiquidGlass
+                        | crate::core::config::GlassMaterialPreset::CrystalGlass
+                ) {
+                    0.03
+                } else {
+                    0.08
+                };
                 let req = GlassDrawRequest {
                     main_rect,
                     drop_rect,
                     edge_mode,
                     meniscus: anim.meniscus.value,
-                    alpha_mul,
+                    alpha_mul: glass_shell_alpha,
                     accent_rgb: smooth_rgb,
                     hover_sheen_x: anim.hover_sheen_x.value,
                     screen_origin_px: *origin_px,
@@ -500,7 +515,9 @@ impl Painter {
                     scale: dev.dpi / 96.0,
                     profile: cfg.island_glass.clone(),
                     tier: *tier,
-                    ambient_tint_alpha: if show_ambient { 0.16 } else { 0.0 },
+                    ambient_tint_alpha: amb_alpha,
+                    self_occlude: cfg.screenshot_visibility != crate::core::config::ScreenshotVisibilityMode::HideIsland,
+                    debug_raw_backdrop: cfg.debug_show_raw_backdrop,
                 };
                 if let Ok(bmp) = engine.render_to_d2d_bitmap(dev, 0, &req) {
                     glass_bmp = Some(bmp);
@@ -606,8 +623,10 @@ impl Painter {
                     }
                 }
 
-                // 5. Content inside main & droplet (clipped cleanly to capsule during transitions)
-                let content_alpha = alpha_mul * anim.content_fade.value.clamp(0.0, 1.0);
+                // 5. Content inside main & droplet (kept sharp and unaffected by glass shell transparency)
+                let content_alpha = alpha_mul
+                    * anim.content_fade.value.clamp(0.0, 1.0)
+                    * cfg.island_glass.foreground_opacity.clamp(0.25, 1.0);
                 let (resolved_state, primary_kind, split_kind) = activity.resolve_layout(cfg);
                 let et = anim.expand_t.value.clamp(0.0, 1.0);
                 let pk = anim.peek_t.value.clamp(0.0, 1.0);
@@ -1280,6 +1299,9 @@ impl Painter {
                     mul_alpha(tokens.text_primary, alpha),
                 );
             }
+            ActivityKind::Agents => {
+                self.draw_compact_agents(ctx, cap, activity, tokens, alpha);
+            }
             _ => {}
         }
     }
@@ -1321,6 +1343,17 @@ impl Painter {
             }
             ActivityKind::FileTray => {
                 self.draw_stacked_cards_icon(ctx, cx, cy, 6.2, mul_alpha(tokens.accent, alpha));
+            }
+            ActivityKind::Agents => {
+                let col = activity
+                    .bridge_view
+                    .primary_session()
+                    .map(|s| {
+                        let [r, g, b] = s.status.accent_rgb();
+                        rgba(r, g, b, 1.0)
+                    })
+                    .unwrap_or(tokens.accent);
+                draw_lucide_icon(ctx, &self.brush, &self.round_stroke, LucideIcon::Bot, cx, cy, 15.0, 1.7, mul_alpha(col, alpha));
             }
             _ => {
                 self.brush.SetColor(&mul_alpha(tokens.accent, alpha));
@@ -1991,13 +2024,14 @@ impl Painter {
         hits: &mut Vec<HitRegion>,
     ) -> (f32, f32) {
         let tab_y = cap.y + 9.0;
-        let nav_items: [(Option<ActivityKind>, HitAction, LucideIcon, &str); 7] = [
+        let nav_items: [(Option<ActivityKind>, HitAction, LucideIcon, &str); 8] = [
             (Some(ActivityKind::Media), HitAction::TabSelect(ActivityKind::Media), LucideIcon::Music2, "Media"),
             (Some(ActivityKind::Timer), HitAction::TabSelect(ActivityKind::Timer), LucideIcon::Timer, "Focus"),
             (Some(ActivityKind::SysMon), HitAction::TabSelect(ActivityKind::SysMon), LucideIcon::Activity, "System"),
             (Some(ActivityKind::FileTray), HitAction::TabSelect(ActivityKind::FileTray), LucideIcon::Layers, "Tray"),
             (Some(ActivityKind::Productivity), HitAction::TabSelect(ActivityKind::Productivity), LucideIcon::LayoutGrid, "Hub"),
             (Some(ActivityKind::Notifications), HitAction::TabSelect(ActivityKind::Notifications), LucideIcon::Bell, "Alerts"),
+            (Some(ActivityKind::Agents), HitAction::TabSelect(ActivityKind::Agents), LucideIcon::Bot, "Agents"),
             (None, HitAction::OpenSettings, LucideIcon::Settings, "Prefs"),
         ];
 
@@ -2019,15 +2053,15 @@ impl Painter {
             radiusX: 17.0,
             radiusY: 17.0,
         };
-        self.brush.SetColor(&mul_alpha(rgba(255, 255, 255, 0.058), alpha));
+        self.brush.SetColor(&mul_alpha(rgba(255, 255, 255, 0.032), alpha));
         ctx.FillRoundedRectangle(&bar_rr, &self.brush);
-        self.brush.SetColor(&mul_alpha(rgba(255, 255, 255, 0.11), alpha));
-        ctx.DrawRoundedRectangle(&bar_rr, &self.brush, 0.85, None);
+        self.brush.SetColor(&mul_alpha(rgba(255, 255, 255, 0.085), alpha));
+        ctx.DrawRoundedRectangle(&bar_rr, &self.brush, 0.70, None);
 
         let inner_pad = 3.0;
         let slot_gap = 3.0;
         let inner_w = (bar_w - inner_pad * 2.0).max(240.0);
-        let slot_w = (inner_w - slot_gap * 6.0) / 7.0;
+        let slot_w = (inner_w - slot_gap * 7.0) / 8.0;
 
         for (idx, (kind_opt, act, _, _)) in nav_items.iter().enumerate() {
             let sx = bar_x + inner_pad + idx as f32 * (slot_w + slot_gap);
@@ -2265,6 +2299,11 @@ impl Painter {
             ActivityKind::Notifications => {
                 self.draw_notifications_tab(
                     ctx, cap, pad, body_y, activity, cfg, tokens, alpha, push_hits, hits,
+                );
+            }
+            ActivityKind::Agents => {
+                self.draw_agents_and_widgets_tab(
+                    ctx, cap, pad, body_y, activity, tokens, alpha, push_hits, hits,
                 );
             }
             _ => {}
@@ -3055,20 +3094,20 @@ impl Painter {
             radiusY: h * 0.45,
         };
         let bg = if active {
-            mul_alpha(tokens.accent, 0.24 * alpha)
+            mul_alpha(tokens.accent, 0.16 * alpha)
         } else if hovered {
-            rgba(255, 255, 255, 0.14 * alpha)
+            rgba(255, 255, 255, 0.10 * alpha)
         } else {
-            rgba(255, 255, 255, 0.075 * alpha)
+            rgba(255, 255, 255, 0.045 * alpha)
         };
         self.brush.SetColor(&bg);
         ctx.FillRoundedRectangle(&rr, &self.brush);
         self.brush.SetColor(&if active {
-            mul_alpha(tokens.accent, 0.65 * alpha)
+            mul_alpha(tokens.accent, 0.44 * alpha)
         } else {
-            rgba(255, 255, 255, 0.14 * alpha)
+            rgba(255, 255, 255, 0.11 * alpha)
         });
-        ctx.DrawRoundedRectangle(&rr, &self.brush, 0.85, None);
+        ctx.DrawRoundedRectangle(&rr, &self.brush, 0.75, None);
     }
 
     unsafe fn draw_stacked_cards_icon(&self, ctx: &ID2D1DeviceContext, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
@@ -4929,7 +4968,7 @@ impl Painter {
         );
     }
 
-    unsafe fn measure_text_width(&self, fmt: &IDWriteTextFormat, text: &str) -> f32 {
+    pub(super) unsafe fn measure_text_width(&self, fmt: &IDWriteTextFormat, text: &str) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&wide, fmt, 2000.0, 40.0) {
             let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();

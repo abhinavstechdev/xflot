@@ -41,9 +41,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-};
+use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY,
@@ -547,18 +545,16 @@ impl SystemEventsMonitor {
             if !has_img {
                 return;
             }
-            // Brief verification via OpenClipboard so transient empty image offers are skipped cleanly
-            if OpenClipboard(None).is_ok() {
-                let _ = CloseClipboard();
-                let mut ev = SmartActivityEvent::simple(
-                    SysNotifyKind::Screenshot,
-                    "screenshot",
-                    "Screenshot Captured",
-                    "Copied to clipboard",
-                );
-                ev.state_flag = true;
-                self.bus.push(AppEvent::SmartActivityTriggered(Box::new(ev)));
-            }
+            // Lock-free format availability check (never call OpenClipboard on WM_CLIPBOARDUPDATE
+            // so Snipping Tool / screenshot apps never face clipboard lock contention).
+            let mut ev = SmartActivityEvent::simple(
+                SysNotifyKind::Screenshot,
+                "screenshot",
+                "Screenshot Captured",
+                "Copied to clipboard",
+            );
+            ev.state_flag = true;
+            self.bus.push(AppEvent::SmartActivityTriggered(Box::new(ev)));
         }
     }
 

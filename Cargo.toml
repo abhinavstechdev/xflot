@@ -5,8 +5,21 @@ edition = "2021"
 description = "Ultra-lightweight native Dynamic Island for Windows 10 and Windows 11"
 license = "MIT"
 
+[lib]
+name = "xflot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xflot"
+path = "src/main.rs"
+
+[[bin]]
+name = "xflot-cli"
+path = "src/bin/xflot_cli.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
@@ -43,10 +56,12 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
@@ -59,6 +74,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

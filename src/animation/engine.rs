@@ -469,9 +469,9 @@ pub fn expanded_content_size(
     use crate::activity::types::ActivityKind;
     use crate::core::config::NavDisplayMode;
     let nav_min_w = if cfg.hub.nav_display_mode == NavDisplayMode::IconsAndText {
-        544.0
+        608.0
     } else {
-        412.0
+        424.0
     };
     let (w, h) = match activity.active_tab {
         ActivityKind::Media => (cfg.expanded_width.max(412.0), MediaExpandedMetrics::default().total_height()),
@@ -540,7 +540,8 @@ pub fn expanded_content_size(
             }
         }
         ActivityKind::Notifications => (cfg.expanded_width.max(472.0), 276.0),
-        _ => (cfg.expanded_width.max(412.0), 140.0),
+        ActivityKind::Agents => (cfg.expanded_width.max(496.0), 296.0),
+        _ => (cfg.expanded_width.max(424.0), 140.0),
     };
     (w.max(nav_min_w), h)
 }

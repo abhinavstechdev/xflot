@@ -5,15 +5,18 @@ use crate::modules::file_shelf::{
 };
 use crate::render::geometry::CapsuleRect;
 use crate::window::monitor::MonitorInfo;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{implement, w};
 use windows::Win32::Devices::Bluetooth::{
     GUID_BLUETOOTHLE_DEVICE_INTERFACE, GUID_BTHPORT_DEVICE_INTERFACE,
 };
 use windows::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINTL, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
+    HRGN, RGN_OR,
 };
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
@@ -31,31 +34,41 @@ use windows::Win32::System::SystemServices::{
     GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, MODIFIERKEYS_FLAGS,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCompositionWindow, COMPOSITIONFORM, CFS_POINT, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR, NI_COMPOSITIONSTR,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_SPACE,
+    GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_MENU, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
-    DBT_DEVTYP_DEVICEINTERFACE, DBT_DEVTYP_VOLUME, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, DEV_BROADCAST_VOLUME,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWLP_USERDATA, GWL_EXSTYLE, HDEVNOTIFY, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
+    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DBT_DEVTYP_VOLUME,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR,
+    DEV_BROADCAST_VOLUME, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWLP_USERDATA, GWL_EXSTYLE, HDEVNOTIFY,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFOCUS,
     WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
 const WM_XFLOT_FOREGROUND: u32 = WM_APP + 102;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
@@ -66,6 +79,37 @@ pub const CANVAS_H_DIP: f32 = 360.0;
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Default)]
+struct WindowInputState {
+    interactive: bool,
+    prev_fg: isize,
+    edit_rects_px: Vec<[i32; 4]>,
+    ime_anchor_px: (i32, i32),
+}
+
+static WINDOW_INPUT_STATES: OnceLock<Mutex<HashMap<isize, WindowInputState>>> = OnceLock::new();
+
+fn window_input_states() -> &'static Mutex<HashMap<isize, WindowInputState>> {
+    WINDOW_INPUT_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_window_input_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowInputState) -> R) -> Option<R> {
+    let mut map = window_input_states().lock().ok()?;
+    let entry = map.entry(hwnd.0 as isize).or_insert_with(|| WindowInputState {
+        interactive: false,
+        prev_fg: 0,
+        edit_rects_px: Vec::new(),
+        ime_anchor_px: (260, 72),
+    });
+    Some(f(entry))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionMode {
+    Passive,
+    Interactive,
+}
 
 #[derive(Debug, Clone)]
 pub enum WindowMsg {
@@ -78,6 +122,7 @@ pub enum WindowMsg {
     LeftDown(f32, f32),
     LeftClick(f32, f32),
     RightClick(f32, f32),
+    CaptureCanceled,
     MouseWheel(i16, f32, f32),
     DragHoverEnter(f32, f32),
     DragHoverOver(f32, f32),
@@ -91,7 +136,13 @@ pub enum WindowMsg {
     DeviceChanged { arrived: bool, is_bt: bool, label: String },
     ClipboardUpdated,
     KeyDown(u32),
+    KeyDownMod { vk: u32, shift: bool, ctrl: bool, alt: bool },
     CharInput(char),
+    FocusGained,
+    FocusLost,
+    ImeStart,
+    ImeComposition { comp: String, cursor: usize, result: Option<String> },
+    ImeEnd,
     HotKey(i32),
     Timer(usize),
 }
@@ -185,6 +236,9 @@ pub struct IslandWindow {
     clipboard_listening: bool,
     ole_drop_registered: bool,
     typing_focus: bool,
+    has_keyboard_focus: bool,
+    ime_composing: bool,
+    in_focus_transition: bool,
     hotkey_registered: bool,
 }
 
@@ -350,6 +404,9 @@ impl IslandWindow {
                 clipboard_listening,
                 ole_drop_registered,
                 typing_focus: false,
+                has_keyboard_focus: false,
+                ime_composing: false,
+                in_focus_transition: false,
                 hotkey_registered,
             })
         }
@@ -406,17 +463,6 @@ impl IslandWindow {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
-            if !topmost {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
         }
     }
 
@@ -429,12 +475,96 @@ impl IslandWindow {
         }
     }
 
+    pub fn release_capture(&self) {
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    pub fn interaction_mode(&self) -> InteractionMode {
+        if self.typing_focus {
+            InteractionMode::Interactive
+        } else {
+            InteractionMode::Passive
+        }
+    }
+
+    pub fn has_typing_focus(&self) -> bool {
+        self.typing_focus
+    }
+
+    pub fn has_keyboard_focus(&self) -> bool {
+        self.has_keyboard_focus
+    }
+
+    pub fn is_ime_composing(&self) -> bool {
+        self.ime_composing
+    }
+
+    pub fn set_keyboard_focus_state(&mut self, focused: bool) {
+        self.has_keyboard_focus = focused;
+    }
+
+    pub fn set_ime_composing_state(&mut self, composing: bool) {
+        self.ime_composing = composing;
+    }
+
+    pub fn sync_editable_regions_dip(&self, rects_dip: &[(f32, f32, f32, f32)], ime_anchor_dip: Option<(f32, f32)>) {
+        let scale = self.dpi_scale();
+        with_window_input_state(self.hwnd, |st| {
+            st.edit_rects_px.clear();
+            for &(x, y, w, h) in rects_dip {
+                st.edit_rects_px.push([
+                    (x * scale).floor() as i32,
+                    (y * scale).floor() as i32,
+                    ((x + w) * scale).ceil() as i32,
+                    ((y + h) * scale).ceil() as i32,
+                ]);
+            }
+            if let Some((ax, ay)) = ime_anchor_dip {
+                st.ime_anchor_px = ((ax * scale).round() as i32, (ay * scale).round() as i32);
+            }
+        });
+    }
+
+    pub fn is_in_focus_transition(&self) -> bool {
+        self.in_focus_transition
+    }
+
     pub fn set_typing_focus(&mut self, enable: bool) {
+        self.set_typing_focus_with_restore(enable, true);
+    }
+
+    pub fn set_typing_focus_with_restore(&mut self, enable: bool, restore_previous_app: bool) {
         if self.typing_focus == enable {
             return;
         }
+        self.in_focus_transition = true;
         self.typing_focus = enable;
+        with_window_input_state(self.hwnd, |st| {
+            st.interactive = enable;
+        });
         unsafe {
+            if enable {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() && fg != self.hwnd && IsWindow(fg).as_bool() {
+                    with_window_input_state(self.hwnd, |st| {
+                        st.prev_fg = fg.0 as isize;
+                    });
+                }
+            } else {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+                self.ime_composing = false;
+                let himc = ImmGetContext(self.hwnd);
+                if !himc.is_invalid() {
+                    let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    let _ = ImmReleaseContext(self.hwnd, himc);
+                }
+            }
             let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             let next_ex = if enable {
                 cur_ex & !(WS_EX_NOACTIVATE.0)
@@ -454,8 +584,30 @@ impl IslandWindow {
             if enable {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(self.hwnd);
+            } else {
+                self.has_keyboard_focus = false;
+                if restore_previous_app {
+                    let prev_raw = with_window_input_state(self.hwnd, |st| {
+                        let p = st.prev_fg;
+                        st.prev_fg = 0;
+                        p
+                    })
+                    .unwrap_or(0);
+                    if prev_raw != 0 {
+                        let prev = HWND(prev_raw as *mut _);
+                        if prev != self.hwnd
+                            && IsWindow(prev).as_bool()
+                            && IsWindowVisible(prev).as_bool()
+                            && GetForegroundWindow() == self.hwnd
+                        {
+                            let _ = SetForegroundWindow(prev);
+                        }
+                    }
+                }
             }
         }
+        self.in_focus_transition = false;
     }
 
     pub fn sync_global_hotkey(&mut self, enable: bool) {
@@ -544,6 +696,9 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        if let Ok(mut map) = window_input_states().lock() {
+            map.remove(&(self.hwnd.0 as isize));
+        }
         unsafe {
             ISLAND_HWND.store(0, Ordering::Relaxed);
             if self.ole_drop_registered {
@@ -628,7 +783,46 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CREATE => LRESULT(0),
         WM_NCHITTEST => LRESULT(1), // HTCLIENT inside SetWindowRgn bounds
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let mut activate = with_window_input_state(hwnd, |st| st.interactive).unwrap_or(false);
+            if !activate {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    activate = with_window_input_state(hwnd, |st| {
+                        st.edit_rects_px
+                            .iter()
+                            .any(|[x1, y1, x2, y2]| pt.x >= *x1 && pt.x <= *x2 && pt.y >= *y1 && pt.y <= *y2)
+                    })
+                    .unwrap_or(false);
+                }
+            }
+            if activate {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() && fg != hwnd && IsWindow(fg).as_bool() {
+                    with_window_input_state(hwnd, |st| {
+                        st.prev_fg = fg.0 as isize;
+                    });
+                }
+                let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if (cur_ex & WS_EX_NOACTIVATE.0) != 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (cur_ex & !WS_EX_NOACTIVATE.0) as isize);
+                }
+                with_window_input_state(hwnd, |st| {
+                    st.interactive = true;
+                });
+                LRESULT(MA_ACTIVATE as isize)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_SETFOCUS => {
+            dispatch(hwnd, WindowMsg::FocusGained);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            dispatch(hwnd, WindowMsg::FocusLost);
+            LRESULT(0)
+        }
         WM_XFLOT_EVENT => {
             dispatch(hwnd, WindowMsg::EventBusReady);
             LRESULT(0)
@@ -655,6 +849,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSELEAVE => {
             dispatch(hwnd, WindowMsg::MouseLeave);
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            dispatch(hwnd, WindowMsg::CaptureCanceled);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -716,7 +914,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            dispatch(hwnd, WindowMsg::KeyDown(wparam.0 as u32));
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            dispatch(
+                hwnd,
+                WindowMsg::KeyDownMod {
+                    vk: wparam.0 as u32,
+                    shift,
+                    ctrl,
+                    alt,
+                },
+            );
             LRESULT(0)
         }
         WM_CHAR => {
@@ -724,6 +933,84 @@ unsafe extern "system" fn wnd_proc(
                 dispatch(hwnd, WindowMsg::CharInput(ch));
             }
             LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let (ax, ay) = with_window_input_state(hwnd, |st| st.ime_anchor_px).unwrap_or((260, 72));
+                let cf = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: POINT { x: ax, y: ay },
+                    ..Default::default()
+                };
+                let _ = ImmSetCompositionWindow(himc, &cf);
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+            dispatch(hwnd, WindowMsg::ImeStart);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_IME_COMPOSITION => {
+            let himc = ImmGetContext(hwnd);
+            let mut handled_result = false;
+            if !himc.is_invalid() {
+                let lp = lparam.0 as u32;
+                let mut result: Option<String> = None;
+                let mut comp = String::new();
+                let mut cursor_chars = 0usize;
+                if (lp & GCS_RESULTSTR.0) != 0 {
+                    let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+                    if bytes > 0 {
+                        let mut buf = vec![0u16; (bytes as usize) / 2];
+                        let got = ImmGetCompositionStringW(
+                            himc,
+                            GCS_RESULTSTR,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            bytes as u32,
+                        );
+                        if got > 0 {
+                            result = Some(String::from_utf16_lossy(&buf[..(got as usize) / 2]));
+                            handled_result = true;
+                        }
+                    }
+                }
+                if (lp & GCS_COMPSTR.0) != 0 {
+                    let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+                    if bytes > 0 {
+                        let mut buf = vec![0u16; (bytes as usize) / 2];
+                        let got = ImmGetCompositionStringW(
+                            himc,
+                            GCS_COMPSTR,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            bytes as u32,
+                        );
+                        if got > 0 {
+                            comp = String::from_utf16_lossy(&buf[..(got as usize) / 2]);
+                        }
+                    }
+                    let cp = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+                    if cp >= 0 {
+                        cursor_chars = cp as usize;
+                    }
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+                dispatch(
+                    hwnd,
+                    WindowMsg::ImeComposition {
+                        comp,
+                        cursor: cursor_chars,
+                        result,
+                    },
+                );
+            }
+            if handled_result {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            dispatch(hwnd, WindowMsg::ImeEnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
             dispatch(hwnd, WindowMsg::HotKey(wparam.0 as i32));
