@@ -86,9 +86,15 @@ Additional flags: `--no-path`, `--no-start-menu`, `--repair`, `--allow-downgrade
 
 Open xflot Settings (`xflot settings --tab installation` or tray/island gear icon → **Install**) to inspect and manage your installation live inside the app:
 
-- **Status & Metadata**: Shows installation scope, installed version & build (`v0.2.1 · Build N`), current running build, installation directory, SHA-256 file integrity status, CLI `PATH` registration, MCP bridge readiness, and Windows Startup status.
-- **Lifecycle Actions**: **Install / Update / Repair**, **Rollback to Previous Build**, **Uninstall** (with data preservation toggle), **Add / Remove CLI from PATH**, **Open Install Folder**, **Copy Install Path**, and **Run Diagnostics**.
-- **AI Client Integration**: Auto-detects **Google Antigravity**, **OpenAI Codex**, **OpenCode**, **Claude Code**, and **VS Code MCP**, previews client-specific config diffs, tests stdio MCP roundtrips, and requires explicit **`Authorize Edit`** confirmation before modifying any client config (while preserving existing servers/settings and creating `.bak` backups).
+- **Status & Metadata**: Shows installation scope, installed version & build (`v0.2.1 · Build N`), running build, available GitHub Release (`Stable` or `Development`), SHA-256 integrity, CLI `PATH`, MCP readiness, and Windows Startup status.
+- **Update Preferences**:
+  - **Automatically check for updates** (enabled by default; checks at startup + configurable frequency: `Startup`, `1h`, `6h`, `24h`, `3d`, `Manual`) without blocking the UI thread.
+  - **Automatically download updates** & **Automatically install updates** (confirmation required by default unless auto-install is explicitly enabled).
+  - **Notify when update available** (triggers temporary Dynamic Island toast with one-click **Update** chip + live download progress bar + post-restart **Update Completed** notification).
+  - **Release Channel**: Switch cleanly between **Stable** (recommended production releases) and **Development** (`dev-latest` CI builds); xflot never silently switches channels.
+  - **Skip This Version** & built-in **Release Notes** viewer.
+- **Lifecycle Actions**: **Check Updates**, **Download & Update**, **Cancel Download**, **Install Globally**, **Repair**, **Rollback to Previous Build**, **Uninstall** (preserving `%APPDATA%\xflot\` user data by default), **Add / Remove PATH**, **Open Folder**, **Copy Path**, and **Run Doctor**.
+- **AI Client Integration**: Auto-detects **Google Antigravity**, **OpenAI Codex**, **OpenCode**, **Claude Code**, and **VS Code MCP**, previews config diffs, tests stdio MCP roundtrips, and requires explicit **`Authorize Edit`** confirmation before modifying any client config (while preserving existing servers/settings and creating `.bak` backups).
 
 ---
 
@@ -112,7 +118,13 @@ xflot restart                          # Restart xflot.exe cleanly
 xflot settings                         # Open xflot Settings window (supports --tab installation)
 
 xflot install [--all-users] [--dir <path>] [--startup] [--desktop] [--launch]
-xflot update [--from <dir>] [--allow-downgrade]
+xflot update --check [--json]          # Check GitHub Releases (native WinHTTP + ETag)
+xflot update --download [--json]       # Download & verify SHA-256 + PE + Authenticode
+xflot update --install [--allow-downgrade] [--json]
+xflot update --channel stable|dev      # Switch release channel without auto-switching users
+xflot update --status [--json]         # Inspect installed/cached update state & preferences
+xflot update --rollback [--json]       # Roll back to previous verified build
+xflot update [--from <dir>]            # Apply local staged package
 xflot repair [--from <dir>]            # Restore corrupted/missing binaries, shaders & icons
 xflot rollback                         # Roll back to .backup_prev previous build
 xflot uninstall [--remove-data]
@@ -222,6 +234,19 @@ Outputs in `dist\`:
 - `dist\xflot-setup-x64.exe` — Single-file Windows installer, updater & uninstaller
 - `dist\xflot-windows-x64-portable.zip` — Portable archive
 - `dist\xflot-cli.exe` — Standalone CLI & MCP binary
+- `dist\xflot-release.json` & `dist\SHA256SUMS.txt` — Release metadata & SHA-256 manifest
+
+### Automated CI & Release Workflows (`.github/workflows/ci-and-release.yml`)
+- **Pull Requests & `main` commits**: Runs the automated test suite on `windows-latest`, builds production binaries & `xflot-setup-x64.exe`, generates `xflot-release.json` + `SHA256SUMS.txt`, uploads build artifacts, and on pushes to `main` publishes/updates the `dev-latest` **prerelease** (never marking experimental commits as Stable releases).
+- **Publishing a Stable Release**:
+  ```powershell
+  # Option A: Push a version tag
+  git tag v0.2.2
+  git push origin v0.2.2
+
+  # Option B: Trigger manually from GitHub Actions -> workflow_dispatch (channel: stable)
+  ```
+  Both run tests, verify checksums, and publish a Stable GitHub Release marked **Latest**.
 
 ---
 

@@ -118,6 +118,28 @@ pub enum AppEvent {
     BridgeUiCommand(BridgeUiAction),
     /// Open Settings window
     OpenSettings,
+    /// Remote update lifecycle events (background WinHTTP -> UI thread)
+    UpdateCheckCompleted {
+        result: Result<crate::installer::updater::UpdateCheckSummary, String>,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+        version_label: String,
+    },
+    UpdateDownloadCompleted {
+        result: Result<crate::installer::updater::DownloadedUpdate, String>,
+        install_after: bool,
+    },
+    TriggerRemoteUpdateCheck {
+        manual: bool,
+    },
+    TriggerRemoteUpdateDownload {
+        install_after: bool,
+    },
+    TriggerRemoteUpdateCancel,
+    TriggerRemoteUpdateInstall,
     /// Toggle visibility
     ToggleHidden,
     /// Quit app

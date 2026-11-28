@@ -1085,8 +1085,122 @@ pub struct Config {
     pub screenshot_visibility: ScreenshotVisibilityMode,
     #[serde(default)]
     pub ai_bridge: AiBridgeConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     #[serde(skip)]
     pub debug_show_raw_backdrop: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+impl ReleaseChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Dev => "Development",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Stable => Self::Dev,
+            Self::Dev => Self::Stable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum UpdateCheckFrequency {
+    StartupOnly,
+    EveryHour,
+    #[default]
+    Every6Hours,
+    Every24Hours,
+    Every3Days,
+    ManualOnly,
+}
+
+impl UpdateCheckFrequency {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::StartupOnly,
+            Self::EveryHour,
+            Self::Every6Hours,
+            Self::Every24Hours,
+            Self::Every3Days,
+            Self::ManualOnly,
+        ]
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&x| x == self).unwrap_or(2);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn interval_secs(self) -> Option<u64> {
+        match self {
+            Self::StartupOnly | Self::ManualOnly => None,
+            Self::EveryHour => Some(3600),
+            Self::Every6Hours => Some(6 * 3600),
+            Self::Every24Hours => Some(24 * 3600),
+            Self::Every3Days => Some(3 * 24 * 3600),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StartupOnly => "Startup",
+            Self::EveryHour => "1h",
+            Self::Every6Hours => "6h",
+            Self::Every24Hours => "24h",
+            Self::Every3Days => "3d",
+            Self::ManualOnly => "Manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub auto_check: bool,
+    pub auto_download: bool,
+    pub auto_install: bool,
+    pub notify_available: bool,
+    pub check_frequency: UpdateCheckFrequency,
+    pub channel: ReleaseChannel,
+    pub skipped_version: Option<String>,
+    pub last_check_epoch: u64,
+    pub cached_etag: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: false,
+            auto_install: false,
+            notify_available: true,
+            check_frequency: UpdateCheckFrequency::Every6Hours,
+            channel: ReleaseChannel::Stable,
+            skipped_version: None,
+            last_check_epoch: 0,
+            cached_etag: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1165,6 +1279,7 @@ impl Default for Config {
             taskbar: TaskbarConfig::default(),
             screenshot_visibility: ScreenshotVisibilityMode::default(),
             ai_bridge: AiBridgeConfig::default(),
+            update: UpdateConfig::default(),
             debug_show_raw_backdrop: false,
         }
     }

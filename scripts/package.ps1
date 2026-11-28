@@ -1,7 +1,9 @@
 # Developer release & installer packaging pipeline for xflot
 param(
     [switch]$SkipBump,
-    [string]$Channel = "stable"
+    [string]$Channel = "stable",
+    [string]$ReleaseTag = "",
+    [string]$ReleaseNotes = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,7 +51,7 @@ try {
     $parts = $cargoVer.Split('.')
     $gitCommit = try { (git rev-parse --short HEAD 2>$null).Trim() } catch { "nogit" }
     if (-not $gitCommit) { $gitCommit = "nogit" }
-    $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH':'mm':'ss'Z'")
 
     $buildMeta = @{
         major = [int]$parts[0]
@@ -115,11 +117,66 @@ try {
     Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath
 
     Copy-Item $cliExe (Join-Path $dist "xflot-cli.exe") -Force
+    $distGuiExe = Join-Path $dist "xflot.exe"
+    Copy-Item $guiExe $distGuiExe -Force
+    $distSetupExe = Join-Path $dist "xflot-setup-x64.exe"
+
+    # 5. Generate authoritative release metadata (xflot-release.json) & SHA256SUMS.txt
+    if (-not $ReleaseTag) {
+        if ($Channel -eq "dev") { $ReleaseTag = "dev-build-$buildNum" } else { $ReleaseTag = "v$cargoVer" }
+    }
+    if (-not $ReleaseNotes) {
+        $ReleaseNotes = "xflot v$cargoVer (Build $buildNum, $Channel, commit $gitCommit)"
+    }
+    function Asset-Entry($path, $name) {
+        if (Test-Path $path) {
+            return @{
+                name = $name
+                size_bytes = (Get-Item $path).Length
+                sha256 = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+        return $null
+    }
+    $relManifest = @{
+        schema_version = 1
+        app_name = "xflot"
+        repo = "abhinavstechdev/xflot"
+        channel = $Channel
+        tag = $ReleaseTag
+        version = $cargoVer
+        build_number = $buildNum
+        build_timestamp = $ts
+        git_commit = $gitCommit
+        data_schema_version = 2
+        release_notes = $ReleaseNotes
+        assets = @{
+            setup_exe = Asset-Entry $distSetupExe "xflot-setup-x64.exe"
+            portable_zip = Asset-Entry $zipPath "xflot-windows-x64-portable.zip"
+            gui_exe = Asset-Entry $distGuiExe "xflot.exe"
+            cli_exe = Asset-Entry (Join-Path $dist "xflot-cli.exe") "xflot-cli.exe"
+        }
+    }
+    $relManifestPath = Join-Path $dist "xflot-release.json"
+    $relManifest | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 $relManifestPath
+
+    $sumsPath = Join-Path $dist "SHA256SUMS.txt"
+    $sumLines = @()
+    foreach ($assetPath in @($distSetupExe, $zipPath, $distGuiExe, (Join-Path $dist "xflot-cli.exe"), $relManifestPath)) {
+        if (Test-Path $assetPath) {
+            $h = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $n = Split-Path -Leaf $assetPath
+            $sumLines += "$h  $n"
+        }
+    }
+    $sumLines | Out-File -Encoding ascii $sumsPath
 
     Write-Host "Packaged Build $buildNum ($cargoVer, $Channel, $gitCommit):"
-    Write-Host "  Installer EXE : $(Join-Path $dist 'xflot-setup-x64.exe')"
+    Write-Host "  Installer EXE : $distSetupExe"
     Write-Host "  Portable ZIP  : $zipPath"
     Write-Host "  CLI Binary    : $(Join-Path $dist 'xflot-cli.exe')"
+    Write-Host "  Release Meta  : $relManifestPath"
+    Write-Host "  Checksums     : $sumsPath"
 }
 finally {
     Remove-Item Env:\XFLOT_EMBED_PAYLOAD_DIR -ErrorAction SilentlyContinue

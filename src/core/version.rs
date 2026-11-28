@@ -97,6 +97,31 @@ pub fn compare_builds(installed: &BuildMetadata, candidate: &BuildMetadata) -> V
     }
 }
 
+/// Extracts optional `Build <N>` number from a GitHub release tag, title, or markdown body.
+pub fn extract_build_number_hint(tag: &str, title: &str, body: &str) -> Option<u64> {
+    if let Some(rest) = tag.trim().strip_prefix("dev-build-") {
+        if let Ok(n) = rest.split(['-', '_']).next().unwrap_or("").parse::<u64>() {
+            return Some(n);
+        }
+    }
+    for src in [title, body] {
+        let lower = src.to_ascii_lowercase();
+        for (pos, _) in lower.match_indices("build ") {
+            let digits: String = src[pos + 6..]
+                .chars()
+                .skip_while(|c| c.is_whitespace() || *c == '`')
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +153,11 @@ mod tests {
         assert_eq!(compare_builds(&installed, &same_build), VersionComparison::SameBuild);
         assert_eq!(compare_builds(&installed, &older_build), VersionComparison::OlderCandidate);
         assert_eq!(compare_builds(&installed, &newer_semver), VersionComparison::NewerAvailable);
+        assert_eq!(extract_build_number_hint("dev-build-112", "", ""), Some(112));
+        assert_eq!(extract_build_number_hint("v0.2.1", "xflot 0.2.1", "Packaged Build 106"), Some(106));
+        assert_eq!(
+            extract_build_number_hint("v0.2.1", "xflot v0.2.1", "Automated build pipeline (`v0.2.1`, Build `106`)"),
+            Some(106)
+        );
     }
 }

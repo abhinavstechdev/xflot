@@ -6,6 +6,7 @@ use xflot::bridge::ipc::{bridge_token_path, NamedPipeClient, DEFAULT_PIPE_NAME};
 use xflot::bridge::mcp::{run_local_http_server, run_stdio_server};
 use xflot::bridge::permissions::{BridgePermission, PermissionManager};
 use xflot::bridge::protocol::{BridgeRequest, ClientIdentity};
+use xflot::core::config::{Config, ReleaseChannel};
 use xflot::core::version::BuildMetadata;
 use xflot::installer::ai_clients::{
     configure_client_integration, detect_all_ai_clients, disconnect_client_at_path,
@@ -17,6 +18,10 @@ use xflot::installer::manifest::{CandidatePackage, InstallScope};
 use xflot::installer::ops::{
     detect_installation_state, install_or_update, repair_installation, rollback_to_previous,
     uninstall_installation, InstallOptions,
+};
+use xflot::installer::updater::{
+    active_installed_or_running_build, check_for_updates, download_and_verify_update,
+    launch_verified_update_installer, load_update_state,
 };
 use xflot::installer::windows_env::{
     find_running_xflot_processes, is_elevated, launch_detached, normalize_dir_for_cmp,
@@ -113,7 +118,7 @@ fn main() {
             return;
         }
         "update" => {
-            handle_install_cmd(rest, json_mode, true);
+            handle_update_cmd(rest, json_mode);
             return;
         }
         "repair" => {
@@ -477,6 +482,231 @@ fn handle_doctor(json_mode: bool) {
     }
     if !rep.healthy {
         std::process::exit(1);
+    }
+}
+
+fn handle_update_cmd(rest: &[String], json_mode: bool) {
+    if has_flag(rest, "--rollback") {
+        handle_rollback_cmd(json_mode);
+        return;
+    }
+
+    if flag_val(rest, "--from").is_some() {
+        handle_install_cmd(rest, json_mode, true);
+        return;
+    }
+
+    let mut cfg = Config::load();
+    let mut channel_changed = false;
+    if let Some(ch_raw) = flag_val(rest, "--channel") {
+        let new_ch = match ch_raw.trim().to_ascii_lowercase().as_str() {
+            "stable" | "prod" | "release" => ReleaseChannel::Stable,
+            "dev" | "development" | "nightly" | "prerelease" => ReleaseChannel::Dev,
+            other => exit_err(
+                json_mode,
+                2,
+                "INVALID_CHANNEL",
+                &format!("Unknown channel '{}'. Expected 'stable' or 'dev'.", other),
+            ),
+        };
+        if cfg.update.channel != new_ch {
+            cfg.update.channel = new_ch;
+            cfg.update.cached_etag = None;
+            channel_changed = true;
+            let _ = cfg.save();
+        }
+    }
+
+    let want_status = has_flag(rest, "--status");
+    let want_check = has_flag(rest, "--check");
+    let want_download = has_flag(rest, "--download");
+    let want_install = has_flag(rest, "--install");
+    let allow_downgrade = has_flag(rest, "--allow-downgrade");
+
+    if channel_changed && !want_status && !want_check && !want_download && !want_install {
+        print_val(
+            json_mode,
+            &json!({
+                "ok": true,
+                "channel": cfg.update.channel.as_str(),
+                "label": cfg.update.channel.label(),
+            }),
+        );
+        return;
+    }
+
+    if want_status {
+        let inst = active_installed_or_running_build();
+        let st = load_update_state();
+        if json_mode {
+            print_val(
+                true,
+                &json!({
+                    "ok": true,
+                    "installed": {
+                        "version": inst.semver,
+                        "build": inst.build_number,
+                        "channel": inst.release_channel,
+                    },
+                    "preferences": cfg.update,
+                    "state": st,
+                }),
+            );
+        } else {
+            println!(
+                "Installed: v{} (Build {}) · Configured Channel: {} · Freq: {} · AutoCheck: {}",
+                inst.semver,
+                inst.build_number,
+                cfg.update.channel.label(),
+                cfg.update.check_frequency.label(),
+                cfg.update.auto_check
+            );
+            if let Some(chk) = st.last_check {
+                println!(
+                    "Last Check ({}): remote {} ({}) — update_available={}",
+                    chk.channel.label(),
+                    chk.remote.display_label(),
+                    chk.comparison,
+                    chk.update_available
+                );
+            }
+            if let Some(dl) = st.downloaded {
+                println!(
+                    "Downloaded Verified Installer: {} ({})",
+                    dl.local_installer_path.display(),
+                    dl.authenticity.label()
+                );
+            }
+        }
+        return;
+    }
+
+    if !want_check && !want_download && !want_install {
+        // Default `xflot update` with no flags checks remote GitHub releases for the configured channel
+        // (matching `xflot update --check`) rather than failing on missing local build artifacts.
+    }
+
+    let summary = match check_for_updates(
+        cfg.update.channel,
+        if want_check { None } else { cfg.update.cached_etag.as_deref() },
+        cfg.update.skipped_version.as_deref(),
+    ) {
+        Ok(s) => {
+            cfg.update.last_check_epoch = s.checked_epoch;
+            if let Some(ref et) = s.etag {
+                cfg.update.cached_etag = Some(et.clone());
+            }
+            let _ = cfg.save();
+            s
+        }
+        Err(e) => {
+            let code = match &e {
+                xflot::installer::updater::UpdateError::RateLimited { .. } => "RATE_LIMITED",
+                xflot::installer::updater::UpdateError::OfflineOrNetwork(_) => "NETWORK_ERROR",
+                xflot::installer::updater::UpdateError::NoReleaseFound(_) => "NOT_FOUND",
+                xflot::installer::updater::UpdateError::VerificationFailed(_) => "VERIFICATION_FAILED",
+                _ => "UPDATE_CHECK_FAILED",
+            };
+            exit_err(json_mode, 1, code, &e.to_string());
+        }
+    };
+
+    if !want_download && !want_install {
+        if json_mode {
+            print_val(true, &json!({ "ok": true, "summary": summary }));
+        } else {
+            println!(
+                "Channel: {} · Installed: {} · Latest: {} [{}] · {}",
+                summary.channel.label(),
+                summary.installed_build.display_version_build(),
+                summary.remote.display_label(),
+                summary.remote.tag_name,
+                summary.comparison
+            );
+            if let Some(ref h) = summary.remote.expected_sha256 {
+                println!("Expected SHA-256: {}", h);
+            }
+            if !summary.remote.release_notes.trim().is_empty() {
+                println!("\nRelease Notes:\n{}", summary.remote.release_notes.trim());
+            }
+        }
+        return;
+    }
+
+    if !summary.update_available && !allow_downgrade && !want_download {
+        print_val(
+            json_mode,
+            &json!({
+                "ok": true,
+                "up_to_date": true,
+                "installed": summary.installed_build,
+                "remote": summary.remote,
+            }),
+        );
+        return;
+    }
+
+    let dl = {
+        let st = load_update_state();
+        if let Some(existing) = st.downloaded {
+            if existing.release.tag_name == summary.remote.tag_name
+                && existing.release.build.build_number == summary.remote.build.build_number
+                && existing.local_installer_path.is_file()
+            {
+                existing
+            } else {
+                match download_and_verify_update(&summary.remote, None, allow_downgrade, |done, tot| {
+                    if !json_mode {
+                        let pct = tot.filter(|&t| t > 0).map(|t| (done * 100) / t).unwrap_or(0);
+                        eprint!("\rDownloading {}: {}% ({} bytes)   ", summary.remote.display_label(), pct, done);
+                    }
+                }) {
+                    Ok(d) => {
+                        if !json_mode {
+                            eprintln!();
+                        }
+                        d
+                    }
+                    Err(e) => exit_err(json_mode, 1, "DOWNLOAD_FAILED", &e.to_string()),
+                }
+            }
+        } else {
+            match download_and_verify_update(&summary.remote, None, allow_downgrade, |done, tot| {
+                if !json_mode {
+                    let pct = tot.filter(|&t| t > 0).map(|t| (done * 100) / t).unwrap_or(0);
+                    eprint!("\rDownloading {}: {}% ({} bytes)   ", summary.remote.display_label(), pct, done);
+                }
+            }) {
+                Ok(d) => {
+                    if !json_mode {
+                        eprintln!();
+                    }
+                    d
+                }
+                Err(e) => exit_err(json_mode, 1, "DOWNLOAD_FAILED", &e.to_string()),
+            }
+        }
+    };
+
+    if want_download && !want_install {
+        print_val(json_mode, &json!({ "ok": true, "downloaded": dl }));
+        return;
+    }
+
+    match launch_verified_update_installer(&dl, allow_downgrade, false, true) {
+        Ok(pid) => print_val(
+            json_mode,
+            &json!({
+                "ok": true,
+                "launched_installer_pid": pid,
+                "installer_path": dl.local_installer_path,
+                "sha256": dl.verified_sha256,
+                "authenticity": dl.authenticity,
+                "target_version": dl.release.build.semver,
+                "target_build": dl.release.build.build_number,
+            }),
+        ),
+        Err(e) => exit_err(json_mode, 1, "INSTALL_FAILED", &e.to_string()),
     }
 }
 
@@ -1148,8 +1378,11 @@ fn exit_err(json_mode: bool, code: i32, err_code: &str, msg: &str) -> ! {
 
 fn print_command_help(cmd: &str) {
     match cmd {
-        "install" | "update" | "repair" => {
+        "install" | "repair" => {
             println!("xflot {cmd} [--all-users] [--dir <path>] [--from local-package|<dir>] [--no-path] [--startup] [--desktop] [--launch] [--allow-downgrade]");
+        }
+        "update" => {
+            println!("xflot update [--check | --download | --install | --status | --rollback | --channel <stable|dev> | --from <dir>] [--allow-downgrade] [--json]");
         }
         "uninstall" => println!("xflot uninstall [--remove-data]"),
         "mcp" => {
@@ -1172,7 +1405,7 @@ fn print_usage() {
          LIFECYCLE & INSTALLATION:\n\
            status | start | stop | restart | settings [--tab <name>]\n\
            --version | doctor\n\
-           install | update [--from local-package|<dir>] | repair | rollback | uninstall [--remove-data]\n\
+           install | update [--check|--download|--install|--status|--rollback|--channel stable|dev|--from <dir>] | repair | rollback | uninstall\n\
          \n\
          MCP & AI AGENTS:\n\
            tools list\n\

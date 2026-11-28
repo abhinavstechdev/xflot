@@ -168,6 +168,16 @@ enum SettingAction {
     InstRepair,
     InstUninstall,
     InstCheckUpdates,
+    InstRemoteDownloadOrInstall,
+    InstRemoteCancel,
+    InstSkipRemoteVersion,
+    InstToggleReleaseNotes,
+    InstToggleUpdateChannel,
+    InstCycleUpdateFreq,
+    InstToggleAutoCheck,
+    InstToggleAutoDownload,
+    InstToggleAutoInstall,
+    InstToggleNotifyAvailable,
     InstInstallLocalBuild,
     InstRollback,
     InstAddPath,
@@ -233,6 +243,8 @@ struct SettingsState {
     install_status_banner: Option<String>,
     selected_ai_client_idx: usize,
     ai_config_authorized: bool,
+    remote_update: crate::installer::updater::RemoteUpdateUiSnapshot,
+    show_release_notes: bool,
     last_edit_at: Option<std::time::Instant>,
     closed: bool,
 }
@@ -379,6 +391,12 @@ impl SettingsWindow {
                 install_status_banner: None,
                 selected_ai_client_idx: 0,
                 ai_config_authorized: false,
+                remote_update: crate::installer::updater::RemoteUpdateUiSnapshot {
+                    last_check: crate::installer::updater::load_update_state().last_check,
+                    downloaded: crate::installer::updater::load_update_state().downloaded,
+                    ..Default::default()
+                },
+                show_release_notes: false,
                 last_edit_at: None,
                 closed: false,
             }));
@@ -440,6 +458,18 @@ impl SettingsWindow {
             }
             s.bridge_snap = bridge;
             if !s.any_portal_active() && s.category == SettingsCategory::AiBridge {
+                s.render();
+            }
+        }
+    }
+
+    pub fn update_remote_status(&mut self, remote: crate::installer::updater::RemoteUpdateUiSnapshot) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.closed {
+                return;
+            }
+            s.remote_update = remote;
+            if !s.any_portal_active() && s.category == SettingsCategory::Installation {
                 s.render();
             }
         }
@@ -2105,101 +2135,230 @@ impl SettingsState {
             path_lbl,
             mcp_lbl
         );
-        self.draw_txt(&self.fmt_label, &line1, 24.0, 94.0, 708.0, 112.0, tokens.text_primary);
+        self.draw_txt(&self.fmt_label, &line1, 24.0, 92.0, 708.0, 108.0, tokens.text_primary);
 
         let inst_ver = st
             .installed_build
             .as_ref()
             .map(|b| format!("v{} (Build {})", b.semver, b.build_number))
             .unwrap_or_else(|| "None".into());
-        let avail_ver = st
-            .available_local_build
-            .as_ref()
-            .map(|(_, b)| format!("v{} (Build {})", b.semver, b.build_number))
-            .unwrap_or_else(|| format!("v{} (Build {})", cur.semver, cur.build_number));
+        let remote_lbl = if self.remote_update.downloading {
+            let pct = self
+                .remote_update
+                .download_total
+                .filter(|&t| t > 0)
+                .map(|t| (self.remote_update.download_bytes * 100) / t)
+                .unwrap_or(0);
+            format!("Downloading {}%...", pct)
+        } else if self.remote_update.checking {
+            "Checking GitHub...".into()
+        } else if let Some(ref sum) = self.remote_update.last_check {
+            if sum.update_available {
+                format!("Update {} [{}]", sum.remote.display_label(), sum.channel.label())
+            } else {
+                format!("Up to date ({})", sum.remote.display_label())
+            }
+        } else {
+            "Not checked yet".into()
+        };
         let line2 = format!(
-            "Installed: {} · Running: v{} (Build {}) · Available Local: {} · {}",
+            "Installed: {} · Running: v{} (Build {}) · GitHub: {}",
             inst_ver,
             cur.semver,
             cur.build_number,
-            avail_ver,
-            st.recommended_action.description()
+            remote_lbl
         );
-        self.draw_txt(&self.fmt_label, &line2, 24.0, 114.0, 708.0, 132.0, tokens.text_secondary);
+        self.draw_txt(&self.fmt_label, &line2, 24.0, 110.0, 708.0, 126.0, tokens.text_secondary);
 
-        let line3 = format!("Location: {} (Last update epoch: {})", st.install_dir.display(), st.last_updated_epoch.unwrap_or(0));
-        self.draw_txt(&self.fmt_label, &line3, 24.0, 134.0, 708.0, 152.0, tokens.text_secondary);
+        let line3 = format!("Location: {} · Channel: {}", st.install_dir.display(), self.cfg.update.channel.label());
+        self.draw_txt(&self.fmt_label, &line3, 24.0, 128.0, 708.0, 144.0, tokens.text_secondary);
 
-        // Scope & install options
+        // Row 1: Scope & install options
         self.draw_btn(
             "Current User (Recommended)",
-            24.0, 156.0, 198.0, 24.0,
+            24.0, 148.0, 196.0, 23.0,
             self.install_scope == InstallScope::CurrentUser,
             tokens,
             SettingAction::InstSelectScope(InstallScope::CurrentUser),
         );
         self.draw_btn(
             "All Users (Program Files)",
-            228.0, 156.0, 184.0, 24.0,
+            226.0, 148.0, 184.0, 23.0,
             self.install_scope == InstallScope::AllUsers,
             tokens,
             SettingAction::InstSelectScope(InstallScope::AllUsers),
         );
         self.draw_btn(
             if self.install_launch_after { "Launch After: On" } else { "Launch After: Off" },
-            420.0, 156.0, 134.0, 24.0,
+            416.0, 148.0, 138.0, 23.0,
             self.install_launch_after,
             tokens,
             SettingAction::InstToggleLaunchAfter,
         );
         self.draw_btn(
             if self.install_desktop_shortcut { "Desktop Icon: On" } else { "Desktop Icon: Off" },
-            560.0, 156.0, 140.0, 24.0,
+            560.0, 148.0, 142.0, 23.0,
             self.install_desktop_shortcut,
             tokens,
             SettingAction::InstToggleDesktopShortcut,
         );
 
-        // Primary dynamic lifecycle action bar
-        let primary_lbl = match st.recommended_action {
-            RecommendedAction::Install => "Install Globally",
-            RecommendedAction::Update => "Update Build",
-            RecommendedAction::Repair => "Repair Install",
-            RecommendedAction::SameBuild => "Reinstall Build",
-            RecommendedAction::Downgrade => "Downgrade",
-        };
-        self.draw_btn(primary_lbl, 24.0, 188.0, 126.0, 26.0, true, tokens, SettingAction::InstInstallOrUpdate);
-        self.draw_btn("Check Updates", 156.0, 188.0, 108.0, 26.0, false, tokens, SettingAction::InstCheckUpdates);
-        self.draw_btn("Local Build", 270.0, 188.0, 100.0, 26.0, false, tokens, SettingAction::InstInstallLocalBuild);
-        self.draw_btn("Repair", 376.0, 188.0, 76.0, 26.0, false, tokens, SettingAction::InstRepair);
-        self.draw_btn("Rollback", 458.0, 188.0, 86.0, 26.0, st.has_backup, tokens, SettingAction::InstRollback);
-        self.draw_btn("Uninstall", 550.0, 188.0, 150.0, 26.0, false, tokens, SettingAction::InstUninstall);
+        // Row 2: Primary dynamic remote & local lifecycle action bar
+        let remote_avail = self
+            .remote_update
+            .last_check
+            .as_ref()
+            .map(|s| s.update_available)
+            .unwrap_or(false);
+        let ready_dl = self.remote_update.downloaded.is_some();
+        if self.remote_update.downloading {
+            self.draw_btn("Cancel Download", 24.0, 176.0, 134.0, 25.0, true, tokens, SettingAction::InstRemoteCancel);
+        } else if remote_avail || ready_dl {
+            let lbl = if ready_dl { "Install Downloaded" } else { "Download & Update" };
+            self.draw_btn(lbl, 24.0, 176.0, 134.0, 25.0, true, tokens, SettingAction::InstRemoteDownloadOrInstall);
+        } else {
+            let primary_lbl = match st.recommended_action {
+                RecommendedAction::Install => "Install Globally",
+                RecommendedAction::Update => "Update Build",
+                RecommendedAction::Repair => "Repair Install",
+                RecommendedAction::SameBuild => "Reinstall Build",
+                RecommendedAction::Downgrade => "Downgrade",
+            };
+            self.draw_btn(primary_lbl, 24.0, 176.0, 134.0, 25.0, true, tokens, SettingAction::InstInstallOrUpdate);
+        }
+        self.draw_btn(
+            if self.remote_update.checking { "Checking..." } else { "Check Updates" },
+            164.0, 176.0, 108.0, 25.0, false, tokens, SettingAction::InstCheckUpdates,
+        );
+        self.draw_btn(
+            if self.show_release_notes { "Hide Notes" } else { "Release Notes" },
+            278.0, 176.0, 102.0, 25.0, self.show_release_notes || remote_avail, tokens, SettingAction::InstToggleReleaseNotes,
+        );
+        self.draw_btn("Skip Ver", 386.0, 176.0, 74.0, 25.0, false, tokens, SettingAction::InstSkipRemoteVersion);
+        self.draw_btn("Repair", 466.0, 176.0, 70.0, 25.0, false, tokens, SettingAction::InstRepair);
+        self.draw_btn("Rollback", 542.0, 176.0, 78.0, 25.0, st.has_backup, tokens, SettingAction::InstRollback);
+        self.draw_btn("Uninstall", 626.0, 176.0, 76.0, 25.0, false, tokens, SettingAction::InstUninstall);
 
-        // PATH, Folder, Diagnostics, Startup bar
-        self.draw_btn("Add CLI to PATH", 24.0, 220.0, 118.0, 24.0, st.path_configured, tokens, SettingAction::InstAddPath);
-        self.draw_btn("Remove PATH", 148.0, 220.0, 102.0, 24.0, false, tokens, SettingAction::InstRemovePath);
-        self.draw_btn("Open Folder", 256.0, 220.0, 102.0, 24.0, false, tokens, SettingAction::InstOpenDir);
-        self.draw_btn("Copy Path", 364.0, 220.0, 92.0, 24.0, false, tokens, SettingAction::InstCopyPath);
-        self.draw_btn("Run Doctor", 462.0, 220.0, 104.0, 24.0, false, tokens, SettingAction::InstRunDoctor);
+        // Row 3: PATH, Folder, Diagnostics, Startup bar
+        self.draw_btn("Add PATH", 24.0, 206.0, 96.0, 22.0, st.path_configured, tokens, SettingAction::InstAddPath);
+        self.draw_btn("Rm PATH", 126.0, 206.0, 86.0, 22.0, false, tokens, SettingAction::InstRemovePath);
+        self.draw_btn("Open Folder", 218.0, 206.0, 100.0, 22.0, false, tokens, SettingAction::InstOpenDir);
+        self.draw_btn("Copy Path", 324.0, 206.0, 90.0, 22.0, false, tokens, SettingAction::InstCopyPath);
+        self.draw_btn("Run Doctor", 420.0, 206.0, 96.0, 22.0, false, tokens, SettingAction::InstRunDoctor);
+        self.draw_btn("Local Build", 522.0, 206.0, 88.0, 22.0, false, tokens, SettingAction::InstInstallLocalBuild);
         self.draw_btn(
             if st.startup_registered { "Startup: On" } else { "Startup: Off" },
-            572.0, 220.0, 128.0, 24.0,
+            616.0, 206.0, 86.0, 22.0,
             st.startup_registered,
             tokens,
             SettingAction::InstToggleStartup,
         );
 
-        let banner = self
-            .install_status_banner
-            .clone()
-            .unwrap_or_else(|| "Notes, tasks, focus history, widgets, presets, settings, and AI permissions stay in %APPDATA%\\xflot.".into());
-        self.draw_txt(&self.fmt_label, &banner, 24.0, 248.0, 708.0, 268.0, tokens.accent);
+        // Row 4: Update Preferences
+        self.draw_btn(
+            &format!("Channel: {}", self.cfg.update.channel.label()),
+            24.0, 233.0, 126.0, 22.0,
+            self.cfg.update.channel == crate::core::config::ReleaseChannel::Dev,
+            tokens,
+            SettingAction::InstToggleUpdateChannel,
+        );
+        self.draw_btn(
+            &format!("Freq: {}", self.cfg.update.check_frequency.label()),
+            156.0, 233.0, 94.0, 22.0,
+            false,
+            tokens,
+            SettingAction::InstCycleUpdateFreq,
+        );
+        self.draw_btn(
+            if self.cfg.update.auto_check { "AutoCheck: On" } else { "AutoCheck: Off" },
+            256.0, 233.0, 112.0, 22.0,
+            self.cfg.update.auto_check,
+            tokens,
+            SettingAction::InstToggleAutoCheck,
+        );
+        self.draw_btn(
+            if self.cfg.update.auto_download { "AutoDL: On" } else { "AutoDL: Off" },
+            374.0, 233.0, 102.0, 22.0,
+            self.cfg.update.auto_download,
+            tokens,
+            SettingAction::InstToggleAutoDownload,
+        );
+        self.draw_btn(
+            if self.cfg.update.auto_install { "AutoInst: On" } else { "AutoInst: Off" },
+            482.0, 233.0, 108.0, 22.0,
+            self.cfg.update.auto_install,
+            tokens,
+            SettingAction::InstToggleAutoInstall,
+        );
+        self.draw_btn(
+            if self.cfg.update.notify_available { "Notify: On" } else { "Notify: Off" },
+            596.0, 233.0, 106.0, 22.0,
+            self.cfg.update.notify_available,
+            tokens,
+            SettingAction::InstToggleNotifyAvailable,
+        );
+
+        let default_banner = if let Some(ref err) = self.remote_update.last_error {
+            format!("Update check: {}", err)
+        } else if let Some(ref dl) = self.remote_update.downloaded {
+            format!("Verified package ready: {} ({})", dl.release.display_label(), dl.authenticity.label())
+        } else if let Some(ref sum) = self.remote_update.last_check {
+            if sum.update_available {
+                format!(
+                    "New {} update {}: verified SHA-256 {}",
+                    sum.channel.label(),
+                    sum.remote.display_label(),
+                    sum.remote.expected_sha256.as_deref().map(|h| &h[..12.min(h.len())]).unwrap_or("digest")
+                )
+            } else {
+                format!(
+                    "Up to date on {} channel ({}) · User data preserved in %APPDATA%\\xflot.",
+                    sum.channel.label(),
+                    sum.remote.display_label()
+                )
+            }
+        } else {
+            "Notes, tasks, focus history, widgets, presets, settings, and AI permissions stay in %APPDATA%\\xflot.".into()
+        };
+        let banner = self.install_status_banner.clone().unwrap_or(default_banner);
+        self.draw_txt(&self.fmt_label, &banner, 24.0, 259.0, 708.0, 277.0, tokens.accent);
+
+        if self.show_release_notes {
+            self.draw_recessed_track(24.0, 284.0, 682.0, 198.0, 10.0);
+            let (title, body) = if let Some(ref sum) = self.remote_update.last_check {
+                (
+                    format!(
+                        "Release Notes — {} ({}) · {}",
+                        sum.remote.release_name,
+                        sum.remote.tag_name,
+                        sum.remote.published_at
+                    ),
+                    if sum.remote.release_notes.trim().is_empty() {
+                        format!("Build {} · {}", sum.remote.build.build_number, sum.remote.html_url)
+                    } else {
+                        sum.remote.release_notes.clone()
+                    },
+                )
+            } else {
+                (
+                    format!("Current Release — v{} (Build {})", cur.semver, cur.build_number),
+                    "Click 'Check Updates' to fetch the latest GitHub Release notes for your selected channel.".into(),
+                )
+            };
+            self.draw_txt(&self.fmt_label, &title, 36.0, 294.0, 696.0, 314.0, tokens.text_primary);
+            self.draw_txt(&self.fmt_label, &body.replace('\n', "   "), 36.0, 320.0, 696.0, 444.0, tokens.text_secondary);
+            self.draw_btn("Back to AI Clients", 36.0, 450.0, 138.0, 24.0, false, tokens, SettingAction::InstToggleReleaseNotes);
+            if remote_avail {
+                self.draw_btn("Download & Update", 182.0, 450.0, 146.0, 24.0, true, tokens, SettingAction::InstRemoteDownloadOrInstall);
+            }
+            return;
+        }
 
         // AI Client Integration Detector & Manager
         self.draw_txt(
             &self.fmt_label,
             "AI Client Integration (Detected Clients · Existing MCP Servers Preserved)",
-            24.0, 274.0, 708.0, 292.0, tokens.text_primary,
+            24.0, 282.0, 708.0, 298.0, tokens.text_primary,
         );
 
         let clients = st.ai_clients;
@@ -2220,7 +2379,7 @@ impl SettingsState {
             } else {
                 short.to_string()
             };
-            self.draw_btn(&badge, cx, 296.0, 130.0, 25.0, i == sel, tokens, SettingAction::InstSelectAiClient(i));
+            self.draw_btn(&badge, cx, 302.0, 130.0, 24.0, i == sel, tokens, SettingAction::InstSelectAiClient(i));
         }
 
         if let Some(cl) = clients.get(sel) {
@@ -2238,25 +2397,25 @@ impl SettingsState {
                 cmd_str,
                 cl.kind.id()
             );
-            self.draw_txt(&self.fmt_label, &info1, 24.0, 328.0, 708.0, 346.0, tokens.text_primary);
-            self.draw_txt(&self.fmt_label, &info2, 24.0, 348.0, 708.0, 366.0, tokens.text_secondary);
+            self.draw_txt(&self.fmt_label, &info1, 24.0, 332.0, 708.0, 348.0, tokens.text_primary);
+            self.draw_txt(&self.fmt_label, &info2, 24.0, 350.0, 708.0, 366.0, tokens.text_secondary);
 
             self.draw_btn(
                 if self.ai_config_authorized { "[x] Authorized Edit" } else { "[ ] Authorize Edit" },
-                24.0, 374.0, 134.0, 25.0,
+                24.0, 372.0, 134.0, 24.0,
                 self.ai_config_authorized,
                 tokens,
                 SettingAction::InstToggleAuthorizeConfigEdit,
             );
-            self.draw_btn("Configure", 164.0, 374.0, 90.0, 25.0, cl.xflot_configured, tokens, SettingAction::InstConfigureAiClient);
-            self.draw_btn("Copy Config", 260.0, 374.0, 96.0, 25.0, false, tokens, SettingAction::InstCopyMcpConfig);
-            self.draw_btn("Test MCP", 362.0, 374.0, 86.0, 25.0, false, tokens, SettingAction::InstTestAiClient);
-            self.draw_btn("Repair", 454.0, 374.0, 72.0, 25.0, false, tokens, SettingAction::InstRepairAiClient);
-            self.draw_btn("Disconnect", 532.0, 374.0, 86.0, 25.0, false, tokens, SettingAction::InstDisconnectAiClient);
-            self.draw_btn("Open File", 624.0, 374.0, 78.0, 25.0, false, tokens, SettingAction::InstOpenAiConfigFile);
+            self.draw_btn("Configure", 164.0, 372.0, 90.0, 24.0, cl.xflot_configured, tokens, SettingAction::InstConfigureAiClient);
+            self.draw_btn("Copy Config", 260.0, 372.0, 96.0, 24.0, false, tokens, SettingAction::InstCopyMcpConfig);
+            self.draw_btn("Test MCP", 362.0, 372.0, 86.0, 24.0, false, tokens, SettingAction::InstTestAiClient);
+            self.draw_btn("Repair", 454.0, 372.0, 72.0, 24.0, false, tokens, SettingAction::InstRepairAiClient);
+            self.draw_btn("Disconnect", 532.0, 372.0, 86.0, 24.0, false, tokens, SettingAction::InstDisconnectAiClient);
+            self.draw_btn("Open File", 624.0, 372.0, 78.0, 24.0, false, tokens, SettingAction::InstOpenAiConfigFile);
 
             let preview = generate_snippet_for_client(cl.kind, &cmd_str).replace('\n', "  ");
-            self.draw_txt(&self.fmt_label, &preview, 24.0, 406.0, 706.0, 480.0, tokens.text_secondary);
+            self.draw_txt(&self.fmt_label, &preview, 24.0, 404.0, 706.0, 480.0, tokens.text_secondary);
         }
     }
 
@@ -2896,10 +3055,97 @@ impl SettingsState {
             SettingAction::InstCheckUpdates => {
                 self.install_state = crate::installer::detect_installation_state(None, None);
                 self.install_status_banner = Some(format!(
-                    "Checked local build: {} ({})",
-                    self.install_state.candidate_build.display_version_build(),
-                    self.install_state.recommended_action.description()
+                    "Checking GitHub Releases ({})...",
+                    self.cfg.update.channel.label()
                 ));
+                self.bus.push(AppEvent::TriggerRemoteUpdateCheck { manual: true });
+                self.render();
+                return;
+            }
+            SettingAction::InstRemoteDownloadOrInstall => {
+                if self.remote_update.downloaded.is_some() {
+                    self.install_status_banner = Some("Launching verified external updater...".into());
+                    self.bus.push(AppEvent::TriggerRemoteUpdateInstall);
+                } else {
+                    self.install_status_banner = Some("Downloading & verifying installer package...".into());
+                    self.bus.push(AppEvent::TriggerRemoteUpdateDownload { install_after: true });
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstRemoteCancel => {
+                self.bus.push(AppEvent::TriggerRemoteUpdateCancel);
+                self.install_status_banner = Some("Download cancelled.".into());
+                self.render();
+                return;
+            }
+            SettingAction::InstSkipRemoteVersion => {
+                if let Some(ref sum) = self.remote_update.last_check {
+                    let vk = sum.remote.version_key();
+                    self.cfg.update.skipped_version = Some(vk.clone());
+                    let _ = self.cfg.save();
+                    self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                    self.install_status_banner = Some(format!("Skipped version {} (manual Check Updates still lists it).", vk));
+                } else {
+                    self.install_status_banner = Some("No remote version checked yet to skip.".into());
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleReleaseNotes => {
+                self.show_release_notes = !self.show_release_notes;
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleUpdateChannel => {
+                self.cfg.update.channel = self.cfg.update.channel.toggle();
+                self.cfg.update.cached_etag = None;
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                self.install_status_banner = Some(format!(
+                    "Switched update channel to {} — checking releases...",
+                    self.cfg.update.channel.label()
+                ));
+                self.bus.push(AppEvent::TriggerRemoteUpdateCheck { manual: true });
+                self.render();
+                return;
+            }
+            SettingAction::InstCycleUpdateFreq => {
+                self.cfg.update.check_frequency = self.cfg.update.check_frequency.next();
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                self.install_status_banner = Some(format!(
+                    "Update check frequency: {}",
+                    self.cfg.update.check_frequency.label()
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleAutoCheck => {
+                self.cfg.update.auto_check = !self.cfg.update.auto_check;
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleAutoDownload => {
+                self.cfg.update.auto_download = !self.cfg.update.auto_download;
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleAutoInstall => {
+                self.cfg.update.auto_install = !self.cfg.update.auto_install;
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleNotifyAvailable => {
+                self.cfg.update.notify_available = !self.cfg.update.notify_available;
+                let _ = self.cfg.save();
+                self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
                 self.render();
                 return;
             }

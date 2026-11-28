@@ -1555,19 +1555,27 @@ impl Painter {
             if notif.app_id.as_ref().map(|s| !s.is_empty()).unwrap_or(false)
                 || notif.launch_target.as_ref().map(|s| !s.is_empty()).unwrap_or(false)
             {
-                let open_w = 42.0;
+                let chip_lbl = match notif.launch_target.as_deref() {
+                    Some("__xflot_update_install__") => "Update",
+                    Some("__xflot_update_apply__") => "Install",
+                    Some("__xflot_update_cancel__") => "Cancel",
+                    _ => "Open",
+                };
+                let open_w = if chip_lbl.len() > 4 { 52.0 } else { 42.0 };
                 let ox = cap.x + cap.w - 12.0 - open_w;
                 let oy = cap.y + cap.h - 27.0;
                 let o_hov = activity.hovered_action == Some(HitAction::NotificationOpen);
-                self.draw_glass_chip(ctx, ox, oy, open_w, 19.0, "Open", o_hov, false, tokens, alpha);
+                self.draw_glass_chip(ctx, ox, oy, open_w, 19.0, chip_lbl, o_hov, chip_lbl != "Open", tokens, alpha);
                 if push_hits {
                     hits.push(HitRegion { x: ox, y: oy, w: open_w, h: 19.0, action: HitAction::NotificationOpen });
                 }
             }
             text_right = px - 8.0;
         } else if notif.level.is_some() {
-            let bx = cap.x + cap.w - 88.0;
+            let has_cancel = notif.launch_target.as_deref() == Some("__xflot_update_cancel__");
             let bw = 72.0;
+            let cancel_w = if has_cancel { 50.0 } else { 0.0 };
+            let bx = cap.x + cap.w - if has_cancel { 142.0 } else { 88.0 };
             let by = cy - 3.5;
             self.brush.SetColor(&mul_alpha(tokens.pill_ctrl_bg, alpha));
             ctx.FillRoundedRectangle(
@@ -1600,6 +1608,15 @@ impl Painter {
                     },
                     &self.brush,
                 );
+            }
+            if has_cancel {
+                let cx_chip = cap.x + cap.w - 14.0 - cancel_w;
+                let cy_chip = cy - 10.0;
+                let c_hov = activity.hovered_action == Some(HitAction::NotificationOpen);
+                self.draw_glass_chip(ctx, cx_chip, cy_chip, cancel_w, 20.0, "Cancel", c_hov, false, tokens, alpha);
+                if push_hits {
+                    hits.push(HitRegion { x: cx_chip, y: cy_chip, w: cancel_w, h: 20.0, action: HitAction::NotificationOpen });
+                }
             }
             text_right = bx - 10.0;
         } else if !activity.notif_queue.is_empty() {

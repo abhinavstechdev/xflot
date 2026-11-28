@@ -8,15 +8,26 @@ use crate::bridge::events::BridgeEventKind;
 use crate::bridge::ipc::NamedPipeServer;
 use crate::bridge::widgets::{eval_visibility, ApprovedWidgetAction, WidgetNode};
 use crate::bridge::AiBridgeState;
+#[cfg_attr(test, allow(unused_imports))]
 use crate::core::config::{
     ClickBehavior, Config, GeometryStyle, GlassQualityMode, HoverRevealTarget, Preset,
     ProductivityToolPersistence, ScreenshotVisibilityMode, ShelfViewMode, TaskbarOperatingMode,
-    TaskbarVisibilityMode, ToolId,
+    TaskbarVisibilityMode, ToolId, UpdateCheckFrequency,
 };
 use crate::core::events::{
     AppEvent, EventBus, MediaSourceKind, NotificationAccessState, SmartActivityEvent, SysNotifyKind,
 };
 use crate::core::profiler::Profiler;
+#[cfg_attr(test, allow(unused_imports))]
+use crate::core::version::BuildMetadata;
+#[cfg_attr(test, allow(unused_imports))]
+use crate::installer::updater::{
+    check_for_updates, download_and_verify_update, launch_verified_update_installer,
+    load_update_state, take_pending_update_completion, DownloadedUpdate, RemoteUpdateUiSnapshot,
+    UpdateCheckSummary,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use crate::integration::gaming::{
     classify_foreground_env, is_foreground_capture_overlay, ForegroundEnv,
 };
@@ -153,6 +164,18 @@ pub struct App {
     ai_bridge: AiBridgeState,
     #[allow(dead_code)]
     pipe_srv: Option<NamedPipeServer>,
+    update_checking: bool,
+    update_downloading: bool,
+    update_download_bytes: u64,
+    update_download_total: Option<u64>,
+    update_cancel_flag: Arc<AtomicBool>,
+    update_last_check: Option<UpdateCheckSummary>,
+    update_downloaded: Option<DownloadedUpdate>,
+    update_error: Option<String>,
+    #[cfg_attr(test, allow(dead_code))]
+    update_startup_done: bool,
+    #[cfg_attr(test, allow(dead_code))]
+    app_launched_at: Instant,
 }
 
 impl App {
@@ -250,6 +273,7 @@ impl App {
         let tb_state = TaskbarState::new(&cfg.taskbar);
         let ai_bridge = AiBridgeState::new(cfg.ai_bridge.max_audit_entries, cfg.ai_bridge.max_events);
 
+        let persisted_upd = load_update_state();
         let mut app = Box::new(Self {
             cfg,
             bus,
@@ -323,10 +347,37 @@ impl App {
             },
             ai_bridge,
             pipe_srv: None,
+            update_checking: false,
+            update_downloading: false,
+            update_download_bytes: 0,
+            update_download_total: None,
+            update_cancel_flag: Arc::new(AtomicBool::new(false)),
+            update_last_check: persisted_upd.last_check,
+            update_downloaded: persisted_upd.downloaded,
+            update_error: persisted_upd.last_error,
+            update_startup_done: false,
+            app_launched_at: Instant::now(),
         });
 
         #[cfg(not(test))]
-        app.sync_bridge_pipe_lifecycle();
+        {
+            app.sync_bridge_pipe_lifecycle();
+            if let Some(done) = take_pending_update_completion(&BuildMetadata::current()) {
+                let mut ev = SmartActivityEvent::simple(
+                    SysNotifyKind::AppToast,
+                    "xflot-update-done",
+                    "xflot Updated",
+                    format!(
+                        "Now running v{} (Build {}) · previous v{} (Build {})",
+                        done.to_version, done.to_build, done.from_version, done.from_build
+                    ),
+                );
+                ev.app_name = Some("xflot Updater".into());
+                ev.accent_rgb = Some([52, 211, 153]);
+                ev.duration_ms_override = Some(6000);
+                app.push_smart_event(ev);
+            }
+        }
         app.sync_bridge_ui_view();
 
         let raw_ptr: *mut Self = &mut *app;
@@ -1257,6 +1308,34 @@ impl App {
                     self.handle_bridge_ui_command(act);
                 }
                 AppEvent::OpenSettings => self.open_settings(),
+                AppEvent::UpdateCheckCompleted { result, manual } => {
+                    self.handle_remote_update_check_completed(result, manual);
+                }
+                AppEvent::UpdateDownloadProgress {
+                    downloaded,
+                    total,
+                    version_label,
+                } => {
+                    self.handle_remote_update_download_progress(downloaded, total, version_label);
+                }
+                AppEvent::UpdateDownloadCompleted {
+                    result,
+                    install_after,
+                } => {
+                    self.handle_remote_update_download_completed(result, install_after);
+                }
+                AppEvent::TriggerRemoteUpdateCheck { manual } => {
+                    self.spawn_remote_update_check(manual);
+                }
+                AppEvent::TriggerRemoteUpdateDownload { install_after } => {
+                    self.spawn_remote_update_download(install_after);
+                }
+                AppEvent::TriggerRemoteUpdateCancel => {
+                    self.cancel_remote_update_download();
+                }
+                AppEvent::TriggerRemoteUpdateInstall => {
+                    self.apply_downloaded_update();
+                }
                 AppEvent::ToggleHidden => {
                     self.activity.user_hidden = !self.activity.user_hidden;
                     self.sync_layout_targets();
@@ -1324,11 +1403,13 @@ impl App {
         let active_media = self.active_media_info();
         let gdiag = self.current_glass_diagnostics();
         let bsnap = self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge);
+        let usnap = self.remote_update_snapshot();
         if let Some(ref mut wnd) = self.settings_wnd {
             if !wnd.is_closed() {
                 let snap = self.profiler.sample_system();
                 wnd.update_perf(snap, &self.cfg, active_media, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
                 wnd.update_bridge(bsnap);
+                wnd.update_remote_status(usnap);
                 wnd.focus();
                 return;
             }
@@ -1337,6 +1418,7 @@ impl App {
         let snap = self.profiler.sample_system();
         if let Ok(mut wnd) = SettingsWindow::open(self.cfg.clone(), snap, self.bus.clone(), active_media, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag) {
             wnd.update_bridge(bsnap);
+            wnd.update_remote_status(usnap);
             self.settings_wnd = Some(wnd);
         }
     }
@@ -1997,6 +2079,28 @@ impl App {
                             .as_ref()
                             .map(|n| (n.source_notif_id, n.app_id.clone(), n.launch_target.clone()))
                             .unwrap_or((None, None, None));
+                        if target.as_deref() == Some("__xflot_update_install__") {
+                            self.activity.dismiss_active_notification(Instant::now());
+                            self.start_notification_contraction();
+                            self.sync_layout_targets();
+                            if self.update_downloaded.is_some() {
+                                self.apply_downloaded_update();
+                            } else {
+                                self.spawn_remote_update_download(true);
+                            }
+                            return;
+                        }
+                        if target.as_deref() == Some("__xflot_update_apply__") {
+                            self.activity.dismiss_active_notification(Instant::now());
+                            self.start_notification_contraction();
+                            self.sync_layout_targets();
+                            self.apply_downloaded_update();
+                            return;
+                        }
+                        if target.as_deref() == Some("__xflot_update_cancel__") {
+                            self.cancel_remote_update_download();
+                            return;
+                        }
                         launch_notification_target(aumid.as_deref(), target.as_deref());
                         if let Some(nid) = id {
                             if let Some(ref ne) = self.notif_engine {
@@ -4719,6 +4823,8 @@ impl WindowHandler for App {
                     let am = self.active_media_info();
                     let gdiag = self.current_glass_diagnostics();
                     let bsnap = self.ai_bridge.ui_snapshot(&self.cfg.ai_bridge);
+                    self.tick_remote_update_scheduler();
+                    let usnap = self.remote_update_snapshot();
                     if let Some(ref mut sw) = self.settings_wnd {
                         if sw.is_closed() {
                             // Release all settings GPU/D2D resources when closed
@@ -4727,6 +4833,7 @@ impl WindowHandler for App {
                             let snap = self.profiler.sample_system();
                             sw.update_perf(snap, &self.cfg, am, self.activity.notif_access.clone(), self.activity.notif_history.len(), gdiag);
                             sw.update_bridge(bsnap);
+                            sw.update_remote_status(usnap);
                         }
                     }
                 } else if id == TIMER_NOTIF_EXPIRE_ID {
@@ -5420,6 +5527,295 @@ impl BridgeHostContext for App {
         self.ai_bridge.widgets.save();
         self.ai_bridge.save_custom_presets();
         self.bus.push(AppEvent::Quit);
+    }
+}
+
+impl App {
+    fn remote_update_snapshot(&self) -> RemoteUpdateUiSnapshot {
+        RemoteUpdateUiSnapshot {
+            checking: self.update_checking,
+            downloading: self.update_downloading,
+            download_bytes: self.update_download_bytes,
+            download_total: self.update_download_total,
+            last_check: self.update_last_check.clone(),
+            downloaded: self.update_downloaded.clone(),
+            last_error: self.update_error.clone(),
+        }
+    }
+
+    fn sync_settings_remote_status(&mut self) {
+        let usnap = self.remote_update_snapshot();
+        if let Some(ref mut sw) = self.settings_wnd {
+            if !sw.is_closed() {
+                sw.update_remote_status(usnap);
+            }
+        }
+    }
+
+    fn tick_remote_update_scheduler(&mut self) {
+        #[cfg(not(test))]
+        {
+            if !self.cfg.update.auto_check
+                || self.cfg.update.check_frequency == UpdateCheckFrequency::ManualOnly
+                || self.activity.gaming_hidden
+                || self.update_checking
+                || self.update_downloading
+            {
+                return;
+            }
+            if !self.update_startup_done {
+                if self.app_launched_at.elapsed().as_secs() >= 4 {
+                    self.update_startup_done = true;
+                    self.spawn_remote_update_check(false);
+                }
+                return;
+            }
+            if let Some(interval) = self.cfg.update.check_frequency.interval_secs() {
+                let now_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if now_epoch.saturating_sub(self.cfg.update.last_check_epoch) >= interval {
+                    self.spawn_remote_update_check(false);
+                }
+            }
+        }
+    }
+
+    fn spawn_remote_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        let bus = self.bus.clone();
+        let channel = self.cfg.update.channel;
+        let etag = if manual { None } else { self.cfg.update.cached_etag.clone() };
+        let skipped = self.cfg.update.skipped_version.clone();
+        self.sync_settings_remote_status();
+
+        std::thread::spawn(move || {
+            let res = check_for_updates(channel, etag.as_deref(), skipped.as_deref())
+                .map_err(|e| e.to_string());
+            bus.push(AppEvent::UpdateCheckCompleted {
+                result: res,
+                manual,
+            });
+        });
+    }
+
+    fn handle_remote_update_check_completed(
+        &mut self,
+        result: Result<UpdateCheckSummary, String>,
+        manual: bool,
+    ) {
+        self.update_checking = false;
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.cfg.update.last_check_epoch = now_epoch;
+
+        match result {
+            Ok(sum) => {
+                if let Some(ref et) = sum.etag {
+                    self.cfg.update.cached_etag = Some(et.clone());
+                }
+                self.update_error = None;
+                self.update_last_check = Some(sum.clone());
+                let _ = self.cfg.save();
+
+                if sum.update_available && (!sum.skipped || manual) {
+                    if self.cfg.update.notify_available {
+                        let mut ev = SmartActivityEvent::simple(
+                            SysNotifyKind::AppToast,
+                            "xflot-update-avail",
+                            "xflot Update Available",
+                            format!(
+                                "{} -> {} ({})",
+                                sum.installed_build.display_version_build(),
+                                sum.remote.display_label(),
+                                sum.channel.label()
+                            ),
+                        );
+                        ev.app_name = Some("xflot Updater".into());
+                        ev.accent_rgb = Some([79, 140, 255]);
+                        ev.launch_target = Some("__xflot_update_install__".into());
+                        ev.duration_ms_override = Some(9000);
+                        self.push_smart_event(ev);
+                    }
+                    if self.cfg.update.auto_download && !sum.skipped {
+                        let install_after = self.cfg.update.auto_install;
+                        self.spawn_remote_update_download(install_after);
+                    }
+                }
+            }
+            Err(err) => {
+                self.update_error = Some(err);
+                let _ = self.cfg.save();
+            }
+        }
+        self.sync_settings_remote_status();
+    }
+
+    fn spawn_remote_update_download(&mut self, install_after: bool) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(ref sum) = self.update_last_check else {
+            self.spawn_remote_update_check(true);
+            return;
+        };
+        let remote = sum.remote.clone();
+        self.update_downloading = true;
+        self.update_download_bytes = 0;
+        self.update_download_total = Some(remote.installer_size_bytes);
+        self.update_error = None;
+        self.update_cancel_flag.store(false, Ordering::SeqCst);
+
+        let bus = self.bus.clone();
+        let cancel = self.update_cancel_flag.clone();
+        let v_lbl = remote.display_label();
+        self.sync_settings_remote_status();
+
+        std::thread::spawn(move || {
+            let mut last_pct = 0u64;
+            let res = download_and_verify_update(&remote, Some(&cancel), false, |dl, tot| {
+                let pct = tot
+                    .filter(|&t| t > 0)
+                    .map(|t| (dl * 100) / t)
+                    .unwrap_or(0);
+                if dl == 0 || pct >= last_pct + 2 || Some(dl) == tot {
+                    last_pct = pct;
+                    bus.push(AppEvent::UpdateDownloadProgress {
+                        downloaded: dl,
+                        total: tot,
+                        version_label: v_lbl.clone(),
+                    });
+                }
+            })
+            .map_err(|e| e.to_string());
+            bus.push(AppEvent::UpdateDownloadCompleted {
+                result: res,
+                install_after,
+            });
+        });
+    }
+
+    fn handle_remote_update_download_progress(
+        &mut self,
+        downloaded: u64,
+        total: Option<u64>,
+        version_label: String,
+    ) {
+        self.update_download_bytes = downloaded;
+        self.update_download_total = total;
+        let frac = total
+            .filter(|&t| t > 0)
+            .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.15);
+        let pct = (frac * 100.0).round() as u32;
+        let sub = match total {
+            Some(t) if t > 0 => format!(
+                "{}% · {:.1} / {:.1} MB",
+                pct,
+                downloaded as f32 / (1024.0 * 1024.0),
+                t as f32 / (1024.0 * 1024.0)
+            ),
+            _ => format!("{:.1} MB downloaded", downloaded as f32 / (1024.0 * 1024.0)),
+        };
+        let mut ev = SmartActivityEvent::simple(
+            SysNotifyKind::DownloadProgress,
+            "xflot-update-progress",
+            format!("Downloading {}", version_label),
+            sub,
+        );
+        ev.level = Some(frac);
+        ev.is_ongoing = true;
+        ev.launch_target = Some("__xflot_update_cancel__".into());
+        self.push_smart_event(ev);
+        self.sync_settings_remote_status();
+    }
+
+    fn handle_remote_update_download_completed(
+        &mut self,
+        result: Result<DownloadedUpdate, String>,
+        install_after: bool,
+    ) {
+        self.update_downloading = false;
+        if self
+            .activity
+            .notification
+            .as_ref()
+            .map(|n| n.coalesce_key == "xflot-update-progress")
+            .unwrap_or(false)
+        {
+            self.activity.dismiss_active_notification(Instant::now());
+            self.start_notification_contraction();
+            self.sync_layout_targets();
+        }
+        match result {
+            Ok(dl) => {
+                self.update_error = None;
+                self.update_downloaded = Some(dl.clone());
+                self.sync_settings_remote_status();
+                if install_after {
+                    self.apply_downloaded_update();
+                } else {
+                    let mut ev = SmartActivityEvent::simple(
+                        SysNotifyKind::AppToast,
+                        "xflot-update-ready",
+                        "Update Verified & Ready",
+                        format!("{} ({})", dl.release.display_label(), dl.authenticity.label()),
+                    );
+                    ev.app_name = Some("xflot Updater".into());
+                    ev.accent_rgb = Some([52, 211, 153]);
+                    ev.launch_target = Some("__xflot_update_apply__".into());
+                    ev.duration_ms_override = Some(9000);
+                    self.push_smart_event(ev);
+                }
+            }
+            Err(err) => {
+                self.update_error = Some(err);
+                self.sync_settings_remote_status();
+            }
+        }
+    }
+
+    fn cancel_remote_update_download(&mut self) {
+        self.update_cancel_flag.store(true, Ordering::SeqCst);
+        self.update_downloading = false;
+        if self
+            .activity
+            .notification
+            .as_ref()
+            .map(|n| n.coalesce_key == "xflot-update-progress")
+            .unwrap_or(false)
+        {
+            self.activity.dismiss_active_notification(Instant::now());
+            self.start_notification_contraction();
+            self.sync_layout_targets();
+        }
+        self.update_error = Some("Download cancelled".into());
+        self.sync_settings_remote_status();
+    }
+
+    fn apply_downloaded_update(&mut self) {
+        let Some(ref dl) = self.update_downloaded else {
+            self.spawn_remote_update_download(true);
+            return;
+        };
+        match launch_verified_update_installer(dl, false, true, true) {
+            Ok(_) => {
+                let _ = self.cfg.save();
+                self.tb_shell.restore();
+                self.bus.push(AppEvent::Quit);
+            }
+            Err(err) => {
+                self.update_error = Some(err.to_string());
+                self.sync_settings_remote_status();
+            }
+        }
     }
 }
 

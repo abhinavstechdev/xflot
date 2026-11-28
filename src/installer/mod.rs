@@ -4,6 +4,7 @@ pub mod hash;
 pub mod manifest;
 pub mod migrations;
 pub mod ops;
+pub mod updater;
 pub mod windows_env;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_payload.rs"));
