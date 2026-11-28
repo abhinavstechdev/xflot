@@ -135,7 +135,11 @@ jobs:
           XFLOT_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
-          cargo test -- --test-threads=1
+          # The Win32 keyboard/IME test needs fresh process-wide window state.
+          $imeTest = 'core::app::tests::productivity_hub_keyboard_editing_focus_ime_and_passive_modes_e2e'
+          cargo test --lib $imeTest -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -- --test-threads=1 --skip $imeTest
 
       - name: Build production binaries, installer, manifest & checksums
         shell: pwsh
