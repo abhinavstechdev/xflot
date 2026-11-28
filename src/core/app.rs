@@ -136,6 +136,7 @@ pub struct App {
     last_track_dir: f32,
     vol_popup_until: Option<Instant>,
     last_frame_time: Instant,
+    last_media_display: (u64, bool),
     dirty_render: bool,
     was_expanded: bool,
     hub_anim_cancellations: u64,
@@ -314,6 +315,7 @@ impl App {
             last_track_dir: 1.0,
             vol_popup_until: None,
             last_frame_time: Instant::now(),
+            last_media_display: (0, false),
             dirty_render: true,
             was_expanded: false,
             hub_anim_cancellations: 0,
@@ -574,6 +576,9 @@ impl App {
 
     fn render_once(&mut self) {
         let t0 = Instant::now();
+        let media = &self.activity.media;
+        let media_position_ms = media.clock.position_ms(t0);
+        self.last_media_display = (media_position_ms / 1000, media_position_ms == media.clock.duration_ms());
         let mut wr = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.window.hwnd, &mut wr);
@@ -585,6 +590,7 @@ impl App {
             &self.cfg,
             &mut self.anim,
             &self.activity,
+            media_position_ms,
             CANVAS_W_DIP,
             &mut self.hit_regions,
             glass_arg,
@@ -613,19 +619,37 @@ impl App {
         self.profiler.record_frame(elapsed_ms, budget_ms);
     }
 
+    fn media_visible_in(&self, layout: (IslandState, ActivityKind, Option<ActivityKind>)) -> bool {
+        let (state, primary, secondary) = layout;
+        self.activity.media.active
+            && !self.is_screenshot_suppressed()
+            && !self.diag_flags.transparent_overlay
+            && match state {
+                IslandState::Expanded => self.activity.active_tab == ActivityKind::Media,
+                IslandState::Compact | IslandState::Split => {
+                    primary == ActivityKind::Media || secondary == Some(ActivityKind::Media)
+                }
+                _ => false,
+            }
+    }
+
+    fn mark_taskbar_media_dirty(&mut self) {
+        if self.cfg.taskbar.widgets.media && self.tb_window.is_some() && self.tb_reveal_t > 0.2 {
+            self.tb_dirty = true;
+        }
+    }
+
     fn sync_layout_targets(&mut self) {
-        let (target_state, _, _) = self.activity.resolve_layout(&self.cfg);
+        let layout = self.activity.resolve_layout(&self.cfg);
+        let (target_state, _, _) = layout;
         let media_expanded =
             target_state == IslandState::Expanded && self.activity.active_tab == ActivityKind::Media;
-        let media_visible =
-            matches!(target_state, IslandState::Compact | IslandState::Split) || media_expanded;
-        let animate_media = self.activity.media.active
-            && self.activity.media.is_playing
+        let animate_media = self.activity.media.clock.is_playing()
             && !self.cfg.ultra_low_resource
             && !self.cfg.reduced_motion;
 
-        self.anim.needs_waveform_tick = media_visible && animate_media;
-        if !media_expanded || !animate_media {
+        self.anim.needs_waveform_tick = self.media_visible_in(layout) && animate_media;
+        if !media_expanded || !self.anim.needs_waveform_tick {
             self.anim.needs_marquee_tick = false;
         }
 
@@ -1036,14 +1060,12 @@ impl App {
         for ev in self.bus.drain() {
             match ev {
                 AppEvent::MediaUpdated {
+                    controller_id,
                     session_key,
                     title,
                     artist,
-                    is_playing,
+                    clock,
                     is_live,
-                    has_duration,
-                    position_ms,
-                    duration_ms,
                     source_app,
                     source_label,
                     source_kind,
@@ -1056,11 +1078,16 @@ impl App {
                     can_next,
                     artwork,
                 } => {
-                    if !self.cfg.modules.media {
+                    if self.media.as_ref().map(MediaController::id) != Some(controller_id) {
                         continue;
                     }
-                    let track_changed = self.activity.media.active
-                        && (self.activity.media.title != title || self.activity.media.artist != artist);
+                    let was_active = self.activity.media.active;
+                    let title_changed = self.activity.media.title != title;
+                    let playback_changed = self.activity.media.clock.is_playing() != clock.is_playing();
+                    let track_changed = was_active
+                        && (self.activity.media.session_key != session_key
+                            || title_changed
+                            || self.activity.media.artist != artist);
                     let mut h = DefaultHasher::new();
                     title.hash(&mut h);
                     artist.hash(&mut h);
@@ -1079,11 +1106,8 @@ impl App {
                     self.activity.media.session_key = session_key;
                     self.activity.media.title = title;
                     self.activity.media.artist = artist;
-                    self.activity.media.is_playing = is_playing;
+                    self.activity.media.clock = clock;
                     self.activity.media.is_live = is_live;
-                    self.activity.media.has_duration = has_duration;
-                    self.activity.media.position_ms = position_ms;
-                    self.activity.media.duration_ms = duration_ms;
                     self.activity.media.source_app = source_app;
                     self.activity.media.source_label = source_label;
                     self.activity.media.source_kind = source_kind;
@@ -1098,32 +1122,35 @@ impl App {
                     self.activity.media.artwork_hash = h.finish();
                     self.activity.media.artwork_bytes = artwork;
 
-                    self.anim.play_morph.set_target(if is_playing { 1.0 } else { 0.0 });
-                    let p_frac = if has_duration && duration_ms > 0 {
-                        (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    self.anim.play_morph.set_target(if clock.is_playing() { 1.0 } else { 0.0 });
                     if track_changed && !self.cfg.reduced_motion && !self.cfg.ultra_low_resource {
                         self.anim.art_slide.value = self.last_track_dir * 20.0;
                         self.anim.art_slide.set_target(0.0);
                         self.anim.title_reveal.value = 10.0;
                         self.anim.title_reveal.set_target(0.0);
                         self.anim.marquee_time = 0.0;
-                        self.anim.progress_smooth.snap(p_frac);
-                    } else {
-                        self.anim.progress_smooth.set_target(p_frac);
                     }
-                    self.sync_layout_targets();
+                    if !was_active || playback_changed || track_changed {
+                        self.sync_layout_targets();
+                    } else if self.media_visible_in(self.activity.resolve_layout(&self.cfg)) {
+                        self.dirty_render = true;
+                    }
+                    if !was_active || playback_changed || title_changed {
+                        self.mark_taskbar_media_dirty();
+                    }
                 }
-                AppEvent::MediaCleared => {
+                AppEvent::MediaCleared { controller_id }
+                    if self.media.as_ref().map(MediaController::id) == Some(controller_id) =>
+                {
                     self.activity.media.clear();
                     self.anim.play_morph.set_target(0.0);
-                    self.anim.progress_smooth.set_target(0.0);
                     self.sync_layout_targets();
+                    self.mark_taskbar_media_dirty();
                 }
-                AppEvent::MediaCommandFailed => {
-                    self.anim.play_morph.set_target(if self.activity.media.active && self.activity.media.is_playing {
+                AppEvent::MediaCommandFailed { controller_id }
+                    if self.media.as_ref().map(MediaController::id) == Some(controller_id) =>
+                {
+                    self.anim.play_morph.set_target(if self.activity.media.active && self.activity.media.clock.is_playing() {
                         1.0
                     } else {
                         0.0
@@ -1430,10 +1457,8 @@ impl App {
         let t = ((px - reg.x) / reg.w.max(1.0)).clamp(0.0, 1.0);
         match action {
             HitAction::MediaSeekBar => {
-                if self.activity.media.active && self.activity.media.duration_ms > 0 && self.activity.media.can_seek {
-                    let target_ms = (self.activity.media.duration_ms as f32 * t).round() as u64;
-                    self.activity.media.position_ms = target_ms;
-                    self.anim.progress_smooth.set_target(t);
+                if self.activity.media.active && self.activity.media.clock.duration_ms() > 0 && self.activity.media.can_seek {
+                    let target_ms = (self.activity.media.clock.duration_ms() as f32 * t).round() as u64;
                     self.anim.seek_popup.set_target(1.0);
                     if let Some(ref m) = self.media {
                         m.seek_to_ms_for(&self.activity.media.session_key, target_ms);
@@ -2941,14 +2966,11 @@ impl App {
         self.activity.media.artist = "M83 · Spotify".to_string();
         self.activity.media.source_label = "Spotify".to_string();
         self.activity.media.source_kind = MediaSourceKind::Spotify;
-        self.activity.media.is_playing = true;
         self.activity.media.is_live = false;
-        self.activity.media.has_duration = true;
         self.activity.media.can_seek = true;
         self.activity.media.can_prev = true;
         self.activity.media.can_next = true;
-        self.activity.media.duration_ms = 244_000;
-        self.activity.media.position_ms = 92_000;
+        self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(92_000, 244_000, true);
         self.sync_layout_targets();
         for _ in 0..90 {
             self.anim.step(1.0 / 120.0, &self.cfg);
@@ -3109,7 +3131,7 @@ impl App {
             "peek" => {
                 self.activity.media.active = true;
                 self.activity.media.title = "Resonance".to_string();
-                self.activity.media.is_playing = true;
+                self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(0, 0, true);
                 self.activity.expanded = false;
                 self.activity.foreground_app_obscuring = true;
                 self.anim.expand_t.snap(0.0);
@@ -3128,15 +3150,11 @@ impl App {
                 self.activity.media.artist = "HOME · Spotify".to_string();
                 self.activity.media.source_label = "Spotify".to_string();
                 self.activity.media.source_kind = MediaSourceKind::Spotify;
-                self.activity.media.is_playing = true;
                 self.activity.media.is_live = false;
-                self.activity.media.has_duration = true;
-                self.activity.media.duration_ms = 212_000;
-                self.activity.media.position_ms = 88_000;
+                self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(88_000, 212_000, true);
                 self.activity.timer.state = TimerState::Idle;
                 self.activity.expanded = false;
                 self.anim.expand_t.snap(0.0);
-                self.anim.progress_smooth.snap(88_000.0 / 212_000.0);
             }
             "split" => {
                 self.activity.media.active = true;
@@ -3144,11 +3162,8 @@ impl App {
                 self.activity.media.artist = "HOME · Spotify".to_string();
                 self.activity.media.source_label = "Spotify".to_string();
                 self.activity.media.source_kind = MediaSourceKind::Spotify;
-                self.activity.media.is_playing = true;
                 self.activity.media.is_live = false;
-                self.activity.media.has_duration = true;
-                self.activity.media.duration_ms = 212_000;
-                self.activity.media.position_ms = 88_000;
+                self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(88_000, 212_000, true);
                 self.activity.timer.mode = crate::activity::types::TimerMode::Focus;
                 self.activity.timer.state = TimerState::Running;
                 self.activity.timer.total_seconds = 25 * 60;
@@ -3157,7 +3172,6 @@ impl App {
                 self.anim.expand_t.snap(0.0);
                 self.anim.timer_play_morph.snap(1.0);
                 self.anim.timer_progress.snap((18.0 * 60.0 + 42.0) / (25.0 * 60.0));
-                self.anim.progress_smooth.snap(88_000.0 / 212_000.0);
             }
             "notification" => {
                 let mut ev = SmartActivityEvent::simple(
@@ -3228,14 +3242,10 @@ impl App {
                 self.activity.media.can_seek = true;
                 self.activity.media.can_prev = true;
                 self.activity.media.can_next = true;
-                self.activity.media.is_playing = true;
                 self.activity.media.is_live = false;
-                self.activity.media.has_duration = true;
-                self.activity.media.duration_ms = 212_000;
-                self.activity.media.position_ms = 114_000;
+                self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(114_000, 212_000, true);
                 self.anim.play_morph.snap(1.0);
                 self.anim.expand_t.snap(1.0);
-                self.anim.progress_smooth.snap(114_000.0 / 212_000.0);
                 self.activity.timer.state = TimerState::Idle;
                 self.activity.expanded = true;
                 self.activity.active_tab = ActivityKind::Media;
@@ -3529,7 +3539,7 @@ impl App {
                 self.activity.media.active = true;
                 self.activity.media.title = "Crystal Optical Glass".to_string();
                 self.activity.media.artist = "HLSL Refraction Shader".to_string();
-                self.activity.media.is_playing = true;
+                self.activity.media.clock = crate::modules::media::PlaybackAnchor::fixed(0, 0, true);
                 self.activity.expanded = true;
                 self.activity.active_tab = ActivityKind::Media;
                 self.anim.expand_t.snap(1.0);
@@ -4754,31 +4764,15 @@ impl WindowHandler for App {
                         }
                     }
                 } else if id == TIMER_1S_ID {
-                    let (cur_state, primary_kind, _) = self.activity.resolve_layout(&self.cfg);
-                    let media_prog_visible = (matches!(cur_state, IslandState::Compact | IslandState::Split)
-                        && primary_kind == ActivityKind::Media)
-                        || (cur_state == IslandState::Expanded
-                            && self.activity.active_tab == ActivityKind::Media);
-                    if media_prog_visible
-                        && self.activity.media.active
-                        && self.activity.media.is_playing
-                        && !self.activity.gaming_hidden
-                        && !self.activity.user_hidden
-                        && self.dragging_slider != Some(HitAction::MediaSeekBar)
+                    if !self.anim.needs_waveform_tick
+                        && self.media_visible_in(self.activity.resolve_layout(&self.cfg))
                     {
-                        self.activity.media.position_ms = self.activity.media.position_ms.saturating_add(1000);
-                        if self.activity.media.duration_ms > 0 {
-                            self.activity.media.position_ms = self
-                                .activity
-                                .media
-                                .position_ms
-                                .min(self.activity.media.duration_ms);
-                            let frac = (self.activity.media.position_ms as f32
-                                / self.activity.media.duration_ms as f32)
-                                .clamp(0.0, 1.0);
-                            self.anim.progress_smooth.set_target(frac);
+                        let media = &self.activity.media;
+                        let position = media.clock.position_ms(Instant::now());
+                        let display = (position / 1000, position == media.clock.duration_ms());
+                        if self.last_media_display != display {
+                            self.dirty_render = true;
                         }
-                        self.dirty_render = true;
                     }
                     if self.activity.timer.is_running() {
                         let outcome = self.focus.tick(&self.cfg, &mut self.activity.timer);

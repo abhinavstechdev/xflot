@@ -135,7 +135,7 @@ jobs:
           XFLOT_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
-          cargo test -- --test-threads=2
+          cargo test -- --test-threads=1
 
       - name: Build production binaries, installer, manifest & checksums
         shell: pwsh
@@ -144,14 +144,10 @@ jobs:
           XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
           XFLOT_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $notes = @(
-            '- Testing GitHub automatic update detection.'
-            '- Testing Dynamic Island update notifications.'
-            '- Testing download progress and cancellation.'
-            '- Testing safe installation and restart.'
-            '- Testing user data preservation.'
-            '- Testing global CLI and MCP connectivity after updating.'
-          ) -join "`n"
+          $notes = (git log -1 --format=%b | Out-String).Trim()
+          if (-not $notes) {
+            $notes = (git log -5 --pretty=format:"- %h %s" | Out-String).Trim()
+          }
           .\scripts\package.ps1 `
             -SkipBump `
             -Channel $env:XFLOT_RELEASE_CHANNEL `
@@ -171,7 +167,7 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Release (Stable on tags/manual, Prerelease on main dev)
+      - name: Publish Development prerelease
         if: steps.meta.outputs.publish == 'true' && steps.meta.outputs.channel == 'dev'
         shell: pwsh
         env:
@@ -187,7 +183,7 @@ jobs:
           $ver = $relMeta.version
 
           $title = if ($pre) {
-            "xflot — Automatic Update System Test"
+            "xflot Dev Build $bnum (v$ver)"
           } else {
             "xflot $tag — Build $bnum"
           }
@@ -226,12 +222,14 @@ jobs:
           } catch {}
 
           if ($pre) {
+            $tagRef = "refs/tags/$tag"
+            $oldTag = [string](git ls-remote --refs origin $tagRef)
+            $oldOid = ($oldTag -split '\s+')[0]
+            git push "--force-with-lease=${tagRef}:$oldOid" origin "${env:GITHUB_SHA}:${tagRef}"
             if ($exists) {
-              gh release edit $tag --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease
               gh release upload $tag @assets --repo "${{ github.repository }}" --clobber
+              gh release edit $tag --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease
             } else {
-              git tag -f $tag
-              git push -f origin $tag
               gh release create $tag @assets --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease
             }
           } else {

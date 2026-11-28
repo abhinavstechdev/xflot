@@ -2322,12 +2322,6 @@ impl SettingsState {
         };
         let banner = self.install_status_banner.clone().unwrap_or(default_banner);
         self.draw_txt(&self.fmt_label, &banner, 24.0, 259.0, 708.0, 277.0, tokens.accent);
-        self.draw_txt(
-            &self.fmt_label,
-            "Update System Test — Successful",
-            24.0, 484.0, 708.0, 502.0,
-            tokens.accent,
-        );
 
         if self.show_release_notes {
             self.draw_recessed_track(24.0, 284.0, 682.0, 198.0, 10.0);

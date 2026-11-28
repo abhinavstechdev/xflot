@@ -2327,11 +2327,11 @@ fn execute_tool(
                 "session_key": m.session_key,
                 "title": m.title,
                 "artist": m.artist,
-                "is_playing": m.is_playing,
+                "is_playing": m.clock.is_playing(),
                 "is_live": m.is_live,
-                "has_duration": m.has_duration,
-                "position_ms": m.position_ms,
-                "duration_ms": m.duration_ms,
+                "has_duration": m.clock.duration_ms() > 0,
+                "position_ms": m.clock.position_ms(Instant::now()),
+                "duration_ms": m.clock.duration_ms(),
                 "source_app": m.source_app,
                 "source_label": m.source_label,
                 "capabilities": {
@@ -3319,7 +3319,7 @@ fn build_state_summary(host: &mut dyn BridgeHostContext) -> Value {
             "active": act.media.active,
             "title": act.media.title,
             "artist": act.media.artist,
-            "is_playing": act.media.is_playing
+            "is_playing": act.media.clock.is_playing()
         },
         "focus": {
             "state": format!("{:?}", act.timer.state),

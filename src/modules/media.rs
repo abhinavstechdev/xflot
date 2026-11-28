@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Foundation::{
     AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation,
@@ -35,6 +35,10 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
+
+mod clock;
+pub use clock::{PlaybackAnchor, PlaybackStateKind};
+use clock::{PlaybackClock, TimelineSnapshot};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MediaSessionInfo {
@@ -100,8 +104,20 @@ enum ConfirmedMediaAction {
 struct QueueInner {
     cmds: VecDeque<MediaCmd>,
     reconcile_pending: bool,
-    playback_seq: u64,
+    session_signals: HashMap<String, [u64; 2]>,
     closed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SessionSignal {
+    Playback,
+    Timeline,
+}
+
+impl QueueInner {
+    fn session_seq(&self, key: &str, signal: SessionSignal) -> u64 {
+        self.session_signals.get(key).map_or(0, |seqs| seqs[signal as usize])
+    }
 }
 
 #[derive(Clone, Default)]
@@ -120,6 +136,16 @@ impl SignalQueue {
                 MediaCmd::Shutdown => {
                     g.closed = true;
                 }
+                MediaCmd::SeekMs(key, position) => {
+                    if let Some(MediaCmd::SeekMs(previous_key, previous_position)) = g.cmds.back_mut() {
+                        if *previous_key == key {
+                            *previous_position = position;
+                            cvar.notify_one();
+                            return;
+                        }
+                    }
+                    g.cmds.push_back(MediaCmd::SeekMs(key, position));
+                }
                 other => {
                     g.cmds.push_back(other);
                 }
@@ -128,18 +154,32 @@ impl SignalQueue {
         }
     }
 
-    fn notify_playback_changed(&self) {
+    fn notify_session_changed(&self, live: &AtomicBool, change: Option<(&str, SessionSignal)>) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut g) = lock.lock() {
-            g.playback_seq = g.playback_seq.wrapping_add(1);
+            if !live.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some((key, signal)) = change {
+                let seq = &mut g.session_signals.entry(key.to_owned()).or_default()[signal as usize];
+                *seq = seq.wrapping_add(1);
+            }
             g.reconcile_pending = true;
             cvar.notify_one();
         }
     }
 
-    fn playback_seq(&self) -> u64 {
+    fn forget_session(&self, live: &AtomicBool, key: &str) {
         let (lock, _) = &*self.inner;
-        lock.lock().map(|g| g.playback_seq).unwrap_or(0)
+        if let Ok(mut g) = lock.lock() {
+            live.store(false, Ordering::Release);
+            g.session_signals.remove(key);
+        }
+    }
+
+    fn session_seq(&self, key: &str, signal: SessionSignal) -> u64 {
+        let (lock, _) = &*self.inner;
+        lock.lock().map_or(0, |g| g.session_seq(key, signal))
     }
 
     fn has_pending_cmds(&self) -> bool {
@@ -149,19 +189,19 @@ impl SignalQueue {
             .unwrap_or(true)
     }
 
-    /// Waits for `PlaybackInfoChanged` (playback_seq advance) or interrupts immediately if a new
-    /// command or shutdown arrives. Returns `(playback_event_received, interrupted_by_cmd_or_close)`.
-    fn wait_for_playback_confirm(&self, prev_seq: u64, timeout: Duration) -> (bool, bool) {
+    /// Returns (matching event received, interrupted by another command or shutdown).
+    fn wait_for_session_signal(&self, key: &str, signal: SessionSignal, prev_seq: u64, timeout: Duration) -> (bool, bool) {
         let (lock, cvar) = &*self.inner;
         let deadline = Instant::now() + timeout;
         let Ok(mut g) = lock.lock() else {
             return (false, true);
         };
         loop {
+            let changed = g.session_seq(key, signal) != prev_seq;
             if g.closed || !g.cmds.is_empty() {
-                return (g.playback_seq != prev_seq, true);
+                return (changed, true);
             }
-            if g.playback_seq != prev_seq {
+            if changed {
                 return (true, false);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -169,11 +209,8 @@ impl SignalQueue {
                 return (false, false);
             }
             match cvar.wait_timeout(g, rem) {
-                Ok((guard, res)) => {
+                Ok((guard, _)) => {
                     g = guard;
-                    if res.timed_out() && g.playback_seq == prev_seq && g.cmds.is_empty() && !g.closed {
-                        return (false, false);
-                    }
                 }
                 Err(_) => return (false, false),
             }
@@ -201,6 +238,7 @@ impl SignalQueue {
 }
 
 pub struct MediaController {
+    id: u64,
     queue: SignalQueue,
     shutdown: Arc<AtomicBool>,
 }
@@ -214,6 +252,8 @@ impl Drop for MediaController {
 
 impl MediaController {
     pub fn start(bus: EventBus, cfg: MediaConfig) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let queue = SignalQueue::default();
         let queue_worker = queue.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -225,12 +265,16 @@ impl MediaController {
                 // WinRT GSMTC async operations & TypedEventHandlers belong in MTA so `.get()`
                 // and cross-thread COM events never deadlock on an unpumped STA window.
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                run_gsmtc_loop(bus, cfg, queue_worker, shutdown_worker);
+                run_gsmtc_loop(id, bus, cfg, queue_worker, shutdown_worker);
                 CoUninitialize();
             })
             .ok();
 
-        Self { queue, shutdown }
+        Self { id, queue, shutdown }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn play_pause_for(&self, session_key: &str) {
@@ -377,16 +421,6 @@ pub fn confirm_playback_outcome(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackStateKind {
-    Closed,
-    Opened,
-    Changing,
-    Stopped,
-    Playing,
-    Paused,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaPlaybackKind {
     Unknown,
     Music,
@@ -406,7 +440,6 @@ pub struct SessionSnapshot {
     pub artist: String,
     pub album_title: String,
     pub genres: Vec<String>,
-    pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
     pub has_finite_duration: bool,
@@ -416,6 +449,8 @@ pub struct SessionSnapshot {
     pub can_play: bool,
     pub can_pause: bool,
     pub process_alive: Option<bool>,
+    timeline: Option<TimelineSnapshot>,
+    playback_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -615,6 +650,7 @@ pub struct SessionRegistry {
     inactive_since: HashMap<String, Instant>,
     last_known_meta: HashMap<String, (String, String)>,
     last_selected_key: Option<String>,
+    selected_by_user: bool,
     generation: u64,
 }
 
@@ -645,6 +681,7 @@ impl SessionRegistry {
     }
 
     pub fn select_key(&mut self, key: Option<String>) {
+        self.selected_by_user = key.is_some();
         self.last_selected_key = key;
     }
 
@@ -696,7 +733,7 @@ impl SessionRegistry {
         let scores: Vec<i32> = scored.iter().map(|(_, sc)| *sc).collect();
 
         if valid.is_empty() {
-            self.last_selected_key = None;
+            self.select_key(None);
             return RankedSessions {
                 valid,
                 scores,
@@ -706,16 +743,14 @@ impl SessionRegistry {
         }
 
         let any_playing = valid.iter().any(|s| s.playback_status == PlaybackStateKind::Playing);
-        let selected_index = if let Some(ref pinned) = self.last_selected_key {
-            if let Some(idx) = valid.iter().position(|s| &s.key == pinned) {
-                // Automatically switch if an active Playing session appeared while pinned is non-playing
-                if any_playing && valid[idx].playback_status != PlaybackStateKind::Playing {
-                    0
-                } else {
-                    idx
-                }
-            } else {
+        let last_index = self.last_selected_key.as_ref()
+            .and_then(|key| valid.iter().position(|snap| &snap.key == key));
+        self.selected_by_user &= last_index.is_some();
+        let selected_index = if let Some(idx) = last_index {
+            if any_playing && !self.selected_by_user && valid[idx].playback_status != PlaybackStateKind::Playing {
                 0
+            } else {
+                idx
             }
         } else if let Some(cur) = os_current_key {
             if let Some(idx) = valid.iter().position(|s| s.key == cur) {
@@ -752,7 +787,7 @@ impl SessionRegistry {
             return ranked;
         }
         let next_idx = (ranked.selected_index + 1) % ranked.valid.len();
-        self.last_selected_key = Some(ranked.valid[next_idx].key.clone());
+        self.select_key(Some(ranked.valid[next_idx].key.clone()));
         RankedSessions {
             valid: ranked.valid,
             scores: ranked.scores,
@@ -1076,6 +1111,9 @@ impl RunningProcesses {
 
 struct SubscribedSession {
     session: GlobalSystemMediaTransportControlsSession,
+    key: String,
+    live: Arc<AtomicBool>,
+    queue: SignalQueue,
     media_token: EventRegistrationToken,
     playback_token: EventRegistrationToken,
     timeline_token: EventRegistrationToken,
@@ -1083,10 +1121,129 @@ struct SubscribedSession {
 
 impl Drop for SubscribedSession {
     fn drop(&mut self) {
+        self.queue.forget_session(&self.live, &self.key);
         let _ = self.session.RemoveMediaPropertiesChanged(self.media_token);
         let _ = self.session.RemovePlaybackInfoChanged(self.playback_token);
         let _ = self.session.RemoveTimelinePropertiesChanged(self.timeline_token);
     }
+}
+
+struct TrackedSession {
+    session: GlobalSystemMediaTransportControlsSession,
+    aumid: String,
+    subscription: Option<SubscribedSession>,
+    clock: PlaybackClock,
+    snapshot: Option<SessionSnapshot>,
+    playback_seq: u64,
+}
+
+impl TrackedSession {
+    fn observe(&mut self, snap: SessionSnapshot, now: Instant) {
+        let track_changed = self.snapshot.as_ref().is_some_and(|old| {
+            !old.title.is_empty() && !snap.title.is_empty()
+                && (old.title != snap.title
+                    || (!old.artist.is_empty() && !snap.artist.is_empty() && old.artist != snap.artist)
+                    || (!old.album_title.is_empty() && !snap.album_title.is_empty() && old.album_title != snap.album_title))
+        });
+        self.clock.update(snap.timeline, snap.playback_status, snap.playback_rate, track_changed, now);
+        self.snapshot = Some(snap);
+    }
+}
+
+#[derive(Default)]
+struct TrackedSessions {
+    sessions: HashMap<String, TrackedSession>,
+    next_id: u64,
+}
+
+impl TrackedSessions {
+    unsafe fn bind(
+        &mut self,
+        sessions: Vec<(String, GlobalSystemMediaTransportControlsSession)>,
+        queue: &SignalQueue,
+    ) -> Vec<(String, GlobalSystemMediaTransportControlsSession)> {
+        let mut keys: Vec<_> = sessions
+            .iter()
+            .map(|(_, session)| {
+                self.sessions.iter().find_map(|(key, tracked)| {
+                    (tracked.session == *session).then(|| key.clone())
+                })
+            })
+            .collect();
+        let exact: HashSet<_> = keys.iter().flatten().cloned().collect();
+        let mut remaining: HashMap<&str, usize> = HashMap::new();
+        for ((aumid, _), key) in sessions.iter().zip(&keys) {
+            if key.is_none() {
+                *remaining.entry(aumid).or_default() += 1;
+            }
+        }
+
+        // GSMTC can re-create all COM proxies when its session list changes. Keep a logical
+        // session across a one-to-one rebinding; identical app IDs alone cannot distinguish tabs.
+        for ((aumid, _), key) in sessions.iter().zip(&mut keys) {
+            if key.is_some() || remaining.get(aumid.as_str()) != Some(&1) {
+                continue;
+            }
+            let mut matches = self.sessions.iter().filter(|(key, tracked)| {
+                tracked.aumid == *aumid && !exact.contains(*key)
+            });
+            if let Some((previous, _)) = matches.next() {
+                if matches.next().is_none() {
+                    *key = Some(previous.clone());
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut bound = Vec::with_capacity(sessions.len());
+        for ((aumid, session), key) in sessions.into_iter().zip(keys) {
+            let key = key.unwrap_or_else(|| {
+                let key = format!("{aumid}#{}", self.next_id);
+                self.next_id += 1;
+                key
+            });
+            let tracked = self.sessions.entry(key.clone()).or_insert_with(|| TrackedSession {
+                session: session.clone(),
+                aumid,
+                subscription: None,
+                clock: PlaybackClock::default(),
+                snapshot: None,
+                playback_seq: 0,
+            });
+            if tracked.session != session {
+                // Cancel the retired proxy's callbacks before subscribing to its replacement.
+                drop(tracked.subscription.take());
+                tracked.session = session.clone();
+            }
+            if tracked.subscription.is_none() {
+                tracked.subscription = subscribe_session(session.clone(), &key, queue);
+            }
+            seen.insert(key.clone());
+            bound.push((key, session));
+        }
+        self.sessions.retain(|key, _| seen.contains(key));
+        bound
+    }
+
+    fn expect_seek(&mut self, key: &str, position_ms: u64) {
+        if let Some(session) = self.sessions.get_mut(key) {
+            session.clock.expect_seek(position_ms, Instant::now());
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct MediaPublication {
+    key: String,
+    title: String,
+    artist: String,
+    clock_generation: u64,
+    session_count: usize,
+    session_index: usize,
+    is_live: bool,
+    can_seek: bool,
+    can_prev: bool,
+    can_next: bool,
 }
 
 struct IdentityCache {
@@ -1334,10 +1491,12 @@ impl SessionManagerConn {
         }));
 
         let q_cs = queue.clone();
+        let g_cs = generation.clone();
         let cs_tok = mgr.CurrentSessionChanged(&TypedEventHandler::<
             GlobalSystemMediaTransportControlsSessionManager,
             CurrentSessionChangedEventArgs,
         >::new(move |_, _| {
+            g_cs.fetch_add(1, Ordering::AcqRel);
             q_cs.push(MediaCmd::Reconcile);
             Ok(())
         }));
@@ -1358,6 +1517,7 @@ impl Drop for SessionManagerConn {
 }
 
 unsafe fn run_gsmtc_loop(
+    controller_id: u64,
     bus: EventBus,
     mut cfg: MediaConfig,
     queue: SignalQueue,
@@ -1367,7 +1527,7 @@ unsafe fn run_gsmtc_loop(
     let mut registry = SessionRegistry::new();
     let mut id_cache = IdentityCache::new();
     let mut thumb_cache: HashMap<(String, String, String), Option<Vec<u8>>> = HashMap::new();
-    let mut subscribed: HashMap<String, SubscribedSession> = HashMap::new();
+    let mut tracked = TrackedSessions::default();
     let mut proc_cache: Option<RunningProcesses> = None;
 
     let mut conn: Option<SessionManagerConn> = None;
@@ -1387,14 +1547,11 @@ unsafe fn run_gsmtc_loop(
     let mut active_sessions: Vec<(String, GlobalSystemMediaTransportControlsSession)> = Vec::new();
     let mut selected_idx: usize = 0;
     let mut need_reconcile = true;
-    let mut event_driven_reconcile = true;
-    let mut last_paused_sig: Option<(String, String, String, u64, u64, usize, usize, bool, bool, bool)> = None;
+    let mut last_publication = None;
 
     while !shutdown.load(Ordering::Acquire) {
         if need_reconcile {
             need_reconcile = false;
-            let is_ev = event_driven_reconcile;
-            event_driven_reconcile = false;
             // Reconnect manager cleanly with bounded retries if disconnected
             if conn.is_none() {
                 for retry_ms in [100u64, 400] {
@@ -1412,17 +1569,17 @@ unsafe fn run_gsmtc_loop(
             if let Some(ref c) = conn {
                 let pass_gen = generation.load(Ordering::Acquire);
                 let ok = reconcile_and_publish(
+                    controller_id,
                     &c.mgr,
                     &cfg,
                     &mut registry,
                     &mut id_cache,
                     &mut thumb_cache,
-                    &mut subscribed,
+                    &mut tracked,
                     &mut proc_cache,
                     &mut active_sessions,
                     &mut selected_idx,
-                    &mut last_paused_sig,
-                    is_ev,
+                    &mut last_publication,
                     &bus,
                     &queue,
                     &generation,
@@ -1430,20 +1587,17 @@ unsafe fn run_gsmtc_loop(
                 );
                 if !ok {
                     // Manager disconnected: tear down cleanly so next pass reconnects
-                    subscribed.clear();
+                    tracked.sessions.clear();
                     conn = None;
-                    last_paused_sig = None;
+                    last_publication = None;
                     need_reconcile = true;
-                    event_driven_reconcile = true;
                     continue;
                 }
             }
         }
 
         // Wait cleanly without busy-looping; wake periodically if paused/expiry tracking active or recovery needed
-        let wait_dur = if !active_sessions.is_empty() {
-            Duration::from_millis(2000)
-        } else if conn.is_none() {
+        let wait_dur = if conn.is_none() {
             Duration::from_millis(1500)
         } else {
             Duration::from_millis(5000)
@@ -1455,7 +1609,6 @@ unsafe fn run_gsmtc_loop(
         }
         if rec_sig {
             need_reconcile = true;
-            event_driven_reconcile = true;
         }
 
         for cmd in cmds {
@@ -1467,18 +1620,15 @@ unsafe fn run_gsmtc_loop(
                 MediaCmd::UpdateConfig(new_cfg) => {
                     cfg = new_cfg;
                     need_reconcile = true;
-                    event_driven_reconcile = true;
                 }
                 MediaCmd::Reconcile => {
                     need_reconcile = true;
-                    event_driven_reconcile = true;
                 }
                 MediaCmd::SwitchSession => {
                     if !active_sessions.is_empty() {
                         selected_idx = (selected_idx + 1) % active_sessions.len();
                         registry.select_key(Some(active_sessions[selected_idx].0.clone()));
                         need_reconcile = true;
-                        event_driven_reconcile = true;
                     }
                 }
                 MediaCmd::PlayPause(_)
@@ -1500,19 +1650,19 @@ unsafe fn run_gsmtc_loop(
                         &queue,
                     );
                     if !ok {
-                        bus.push(AppEvent::MediaCommandFailed);
+                        bus.push(AppEvent::MediaCommandFailed { controller_id });
+                    } else if let TargetedCmdKind::SeekMs(ms) = kind {
+                        if let Some(key) = expected_key.as_ref().or_else(|| active_sessions.get(selected_idx).map(|(key, _)| key)) {
+                            tracked.expect_seek(key, ms);
+                        }
                     }
-                    // Always clear paused dedup and re-publish authoritative GSMTC state immediately
-                    last_paused_sig = None;
                     need_reconcile = true;
-                    event_driven_reconcile = true;
                 }
                 MediaCmd::GetSessions(reply) => {
                     let list = build_session_info_list(
                         &active_sessions,
                         selected_idx,
-                        &mut id_cache,
-                        proc_cache.as_ref(),
+                        &tracked,
                     );
                     let _ = reply.send(list);
                 }
@@ -1523,17 +1673,14 @@ unsafe fn run_gsmtc_loop(
                         let list = build_session_info_list(
                             &active_sessions,
                             selected_idx,
-                            &mut id_cache,
-                            proc_cache.as_ref(),
+                            &tracked,
                         );
                         if let Some(info) = list.into_iter().find(|i| i.key == key) {
                             let _ = reply.send(Ok(info));
                         } else {
                             let _ = reply.send(Err("Session no longer active".to_string()));
                         }
-                        last_paused_sig = None;
                         need_reconcile = true;
-                        event_driven_reconcile = true;
                     } else {
                         let _ = reply.send(Err(format!("Media session '{}' not found", key)));
                     }
@@ -1549,59 +1696,55 @@ unsafe fn run_gsmtc_loop(
                         session_key.as_deref(),
                         action,
                         &queue,
+                        &mut tracked,
                     );
                     let _ = reply.send(outcome);
-                    last_paused_sig = None;
                     need_reconcile = true;
-                    event_driven_reconcile = true;
                 }
             }
         }
 
         // Periodic lightweight reconciliation when sessions exist (catches missed end/close/expiry)
-        if !need_reconcile && (!active_sessions.is_empty() || conn.is_none()) {
+        if !need_reconcile
+            && (!active_sessions.is_empty() || conn.as_ref().is_none_or(|c| c.sc_tok.is_err()))
+        {
             need_reconcile = true;
         }
     }
 
-    subscribed.clear();
+    tracked.sessions.clear();
     drop(conn);
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn reconcile_and_publish(
+    controller_id: u64,
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     cfg: &MediaConfig,
     registry: &mut SessionRegistry,
     id_cache: &mut IdentityCache,
     thumb_cache: &mut HashMap<(String, String, String), Option<Vec<u8>>>,
-    subscribed: &mut HashMap<String, SubscribedSession>,
+    tracked: &mut TrackedSessions,
     proc_cache: &mut Option<RunningProcesses>,
     active_sessions: &mut Vec<(String, GlobalSystemMediaTransportControlsSession)>,
     selected_idx: &mut usize,
-    last_paused_sig: &mut Option<(String, String, String, u64, u64, usize, usize, bool, bool, bool)>,
-    event_driven: bool,
+    last_publication: &mut Option<MediaPublication>,
     bus: &EventBus,
     queue: &SignalQueue,
     generation: &Arc<AtomicU64>,
     pass_gen: u64,
 ) -> bool {
     let Ok(list) = mgr.GetSessions() else {
-        subscribed.clear();
+        tracked.sessions.clear();
         active_sessions.clear();
         *selected_idx = 0;
-        *last_paused_sig = None;
+        *last_publication = None;
         registry.select_key(None);
-        bus.push(AppEvent::MediaCleared);
+        bus.push(AppEvent::MediaCleared { controller_id });
         return false;
     };
 
-    let os_cur_aumid = mgr
-        .GetCurrentSession()
-        .ok()
-        .and_then(|s| s.SourceAppUserModelId().ok())
-        .map(|h| h.to_string())
-        .unwrap_or_default();
+    let os_current = mgr.GetCurrentSession().ok();
 
     let count = list.Size().unwrap_or(0);
     let now = Instant::now();
@@ -1613,35 +1756,19 @@ unsafe fn reconcile_and_publish(
         *proc_cache = Some(RunningProcesses::capture());
     }
 
-    let mut aumid_counts: HashMap<String, usize> = HashMap::new();
-    let mut raw_sessions: Vec<(String, GlobalSystemMediaTransportControlsSession)> = Vec::new();
-    let mut seen_keys = HashSet::new();
-
+    let mut raw_sessions = Vec::new();
     for i in 0..count {
         if let Ok(sess) = list.GetAt(i) {
-            let aumid = sess
-                .SourceAppUserModelId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let occ = aumid_counts.entry(aumid.clone()).or_insert(0);
-            let key = format!("{}#{}", aumid, *occ);
-            *occ += 1;
-            seen_keys.insert(key.clone());
-            raw_sessions.push((key, sess));
-        }
-    }
-
-    // Evict removed/disconnected sessions cleanly
-    subscribed.retain(|k, _| seen_keys.contains(k));
-
-    // Subscribe to newly appeared sessions
-    for (key, sess) in &raw_sessions {
-        if !subscribed.contains_key(key) {
-            if let Some(sub) = subscribe_session(sess.clone(), queue, generation) {
-                subscribed.insert(key.clone(), sub);
+            if let Ok(aumid) = sess.SourceAppUserModelId() {
+                raw_sessions.push((aumid.to_string(), sess));
             }
         }
     }
+    if generation.load(Ordering::Acquire) != pass_gen {
+        queue.push(MediaCmd::Reconcile);
+        return true;
+    }
+    let raw_sessions = tracked.bind(raw_sessions, queue);
 
     let mut snapshots = Vec::new();
     let mut session_map: HashMap<String, GlobalSystemMediaTransportControlsSession> = HashMap::new();
@@ -1652,18 +1779,22 @@ unsafe fn reconcile_and_publish(
             queue.push(MediaCmd::Reconcile);
             return true;
         }
+        let playback_seq = queue.session_seq(&key, SessionSignal::Playback);
         let Some(mut snap) = read_session_snapshot(
             &sess,
             &key,
             proc_cache.as_ref(),
             id_cache,
         ) else {
-            subscribed.remove(&key);
             continue;
         };
 
+        if generation.load(Ordering::Acquire) != pass_gen || queue.session_seq(&key, SessionSignal::Playback) != playback_seq {
+            queue.push(MediaCmd::Reconcile);
+            return true;
+        }
+
         if snap.playback_status == PlaybackStateKind::Closed {
-            subscribed.remove(&key);
             continue;
         }
 
@@ -1679,21 +1810,37 @@ unsafe fn reconcile_and_publish(
             }
         }
 
-        if os_current_key.is_none() && !os_cur_aumid.is_empty() && snap.aumid == os_cur_aumid {
+        if os_current.as_ref() == Some(&sess) {
             os_current_key = Some(key.clone());
+        }
+        if let Some(session) = tracked.sessions.get_mut(&key) {
+            session.observe(snap.clone(), Instant::now());
+            session.playback_seq = playback_seq;
         }
         session_map.insert(key.clone(), sess);
         snapshots.push(snap);
     }
 
+    if os_current_key.is_none() {
+        // The current-session getter may return another proxy for the same logical session.
+        if let Some(aumid) = os_current.and_then(|session| session.SourceAppUserModelId().ok()) {
+            let aumid = aumid.to_string();
+            let mut matching = snapshots.iter().filter(|snap| snap.aumid == aumid);
+            if let Some(current) = matching.next() {
+                if matching.next().is_none() {
+                    os_current_key = Some(current.key.clone());
+                }
+            }
+        }
+    }
     let ranked = registry.reconcile(&snapshots, os_current_key.as_deref(), cfg, Instant::now());
     if ranked.valid.is_empty() {
-        let had_any = !active_sessions.is_empty() || last_paused_sig.is_some();
+        let had_any = !active_sessions.is_empty() || last_publication.is_some();
         active_sessions.clear();
         *selected_idx = 0;
-        *last_paused_sig = None;
-        if had_any || event_driven {
-            bus.push(AppEvent::MediaCleared);
+        *last_publication = None;
+        if had_any {
+            bus.push(AppEvent::MediaCleared { controller_id });
         }
         return true;
     }
@@ -1708,17 +1855,47 @@ unsafe fn reconcile_and_publish(
     *selected_idx = ranked.selected_index.min(active_sessions.len().saturating_sub(1));
 
     let Some(sel_snap) = ranked.valid.get(*selected_idx) else {
-        bus.push(AppEvent::MediaCleared);
+        bus.push(AppEvent::MediaCleared { controller_id });
         return true;
     };
     let Some((_, sel_sess)) = active_sessions.get(*selected_idx) else {
-        bus.push(AppEvent::MediaCleared);
+        bus.push(AppEvent::MediaCleared { controller_id });
         return true;
     };
+    let selected = &tracked.sessions[&sel_snap.key];
+    let clock = selected.clock.anchor();
+    let id = id_cache.resolve(&sel_snap.aumid, None);
+    let is_live = classify_live_stream(sel_snap);
+    let display_title = if sel_snap.title.trim().is_empty() {
+        id.display_name.clone()
+    } else {
+        sel_snap.title.clone()
+    };
+    let display_artist = if sel_snap.artist.trim().is_empty() {
+        id.display_name.clone()
+    } else {
+        sel_snap.artist.clone()
+    };
+    let can_seek = sel_snap.can_seek && clock.duration_ms() > 0 && !is_live;
+    let publication = MediaPublication {
+        key: sel_snap.key.clone(),
+        title: display_title,
+        artist: display_artist,
+        clock_generation: selected.clock.generation(),
+        session_count: active_sessions.len(),
+        session_index: *selected_idx,
+        is_live,
+        can_seek,
+        can_prev: sel_snap.can_prev,
+        can_next: sel_snap.can_next,
+    };
+    if last_publication.as_ref() == Some(&publication) {
+        return true;
+    }
 
     // Cached + strictly bounded thumbnail read so slow streams NEVER block media detection
     let thumb_key = (
-        sel_snap.aumid.clone(),
+        sel_snap.key.clone(),
         sel_snap.title.clone(),
         sel_snap.artist.clone(),
     );
@@ -1738,7 +1915,9 @@ unsafe fn reconcile_and_publish(
         fetched
     };
 
-    if generation.load(Ordering::Acquire) != pass_gen {
+    if generation.load(Ordering::Acquire) != pass_gen
+        || queue.session_seq(&sel_snap.key, SessionSignal::Playback) != selected.playback_seq
+    {
         queue.push(MediaCmd::Reconcile);
         return true;
     }
@@ -1746,56 +1925,18 @@ unsafe fn reconcile_and_publish(
     if let Ok(info) = sel_sess.GetPlaybackInfo() {
         if info.PlaybackStatus().ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
             queue.push(MediaCmd::Reconcile);
-            bus.push(AppEvent::MediaCleared);
+            bus.push(AppEvent::MediaCleared { controller_id });
             return true;
         }
-    }
-
-    let id = id_cache.resolve(&sel_snap.aumid, None);
-    let is_live = classify_live_stream(sel_snap);
-    let is_playing = sel_snap.playback_status == PlaybackStateKind::Playing;
-    let display_title = if sel_snap.title.trim().is_empty() {
-        id.display_name.clone()
-    } else {
-        sel_snap.title.clone()
-    };
-    let display_artist = if sel_snap.artist.trim().is_empty() {
-        id.display_name.clone()
-    } else {
-        sel_snap.artist.clone()
-    };
-    let can_seek = sel_snap.can_seek && sel_snap.has_finite_duration && !is_live;
-
-    if !is_playing {
-        let sig = (
-            sel_snap.key.clone(),
-            display_title.clone(),
-            display_artist.clone(),
-            sel_snap.position_ms,
-            sel_snap.duration_ms,
-            active_sessions.len(),
-            *selected_idx,
-            can_seek,
-            sel_snap.can_prev,
-            sel_snap.can_next,
-        );
-        if !event_driven && last_paused_sig.as_ref() == Some(&sig) {
-            return true;
-        }
-        *last_paused_sig = Some(sig);
-    } else {
-        *last_paused_sig = None;
     }
 
     bus.push(AppEvent::MediaUpdated {
-        session_key: sel_snap.key.clone(),
-        title: display_title,
-        artist: display_artist,
-        is_playing,
+        controller_id,
+        session_key: publication.key.clone(),
+        title: publication.title.clone(),
+        artist: publication.artist.clone(),
+        clock,
         is_live,
-        has_duration: sel_snap.has_finite_duration,
-        position_ms: sel_snap.position_ms,
-        duration_ms: sel_snap.duration_ms,
         source_app: sel_snap.aumid.clone(),
         source_label: id.display_name,
         source_kind: id.source_kind,
@@ -1808,6 +1949,7 @@ unsafe fn reconcile_and_publish(
         can_next: sel_snap.can_next,
         artwork,
     });
+    *last_publication = Some(publication);
     true
 }
 
@@ -1841,16 +1983,16 @@ unsafe fn execute_targeted_command(
     kind: TargetedCmdKind,
     queue: &SignalQueue,
 ) -> bool {
-    let sess = if let Some(ek) = expected_key {
-        let Some((_, s)) = active_sessions.iter().find(|(k, _)| k == ek) else {
+    let (key, sess) = if let Some(ek) = expected_key {
+        let Some(picked) = active_sessions.iter().find(|(k, _)| k == ek) else {
             return false;
         };
-        s
+        picked
     } else {
-        let Some((_, s)) = active_sessions.get(selected_idx) else {
+        let Some(picked) = active_sessions.get(selected_idx) else {
             return false;
         };
-        s
+        picked
     };
 
     let Ok(info) = sess.GetPlaybackInfo() else {
@@ -1891,7 +2033,7 @@ unsafe fn execute_targeted_command(
             if !ctrls.IsPlaybackPositionEnabled().unwrap_or(false) {
                 return false;
             }
-            let ticks = (ms as i64) * 10_000;
+            let ticks = seek_ticks(sess, ms);
             return sess
                 .TryChangePlaybackPositionAsync(ticks)
                 .ok()
@@ -1906,7 +2048,7 @@ unsafe fn execute_targeted_command(
     let can_toggle = ctrls.IsPlayPauseToggleEnabled().unwrap_or(false);
     let (op_kind, target_playing) = choose_play_pause_op(status_before, can_play, can_pause, can_toggle);
 
-    let seq_before = queue.playback_seq();
+    let seq_before = queue.session_seq(key, SessionSignal::Playback);
     let native_ok = match op_kind {
         PlayPauseOp::UsePlay => sess
             .TryPlayAsync()
@@ -1932,10 +2074,10 @@ unsafe fn execute_targeted_command(
 
     // Confirm playback actually changed via PlaybackInfoChanged + re-read GetPlaybackInfo().
     // Also pause briefly to detect instant `Playing -> Paused` bounces unless interrupted by a newer command.
-    let (ev_seen, interrupted) = queue.wait_for_playback_confirm(seq_before, Duration::from_millis(450));
+    let (ev_seen, interrupted) = queue.wait_for_session_signal(key, SessionSignal::Playback, seq_before, Duration::from_millis(450));
     if !interrupted && ev_seen && !queue.has_pending_cmds() {
-        let seq_mid = queue.playback_seq();
-        let _ = queue.wait_for_playback_confirm(seq_mid, Duration::from_millis(160));
+        let seq_mid = queue.session_seq(key, SessionSignal::Playback);
+        let _ = queue.wait_for_session_signal(key, SessionSignal::Playback, seq_mid, Duration::from_millis(160));
     }
 
     let confirmed_status = read_status_kind(sess);
@@ -1953,15 +2095,17 @@ fn status_kind_label(s: PlaybackStateKind) -> &'static str {
     }
 }
 
-unsafe fn build_session_info_list(
+fn build_session_info_list(
     active_sessions: &[(String, GlobalSystemMediaTransportControlsSession)],
     selected_idx: usize,
-    id_cache: &mut IdentityCache,
-    procs: Option<&RunningProcesses>,
+    tracked: &TrackedSessions,
 ) -> Vec<MediaSessionInfo> {
     let mut out = Vec::with_capacity(active_sessions.len());
-    for (idx, (key, sess)) in active_sessions.iter().enumerate() {
-        if let Some(snap) = read_session_snapshot(sess, key, procs, id_cache) {
+    let now = Instant::now();
+    for (idx, (key, _)) in active_sessions.iter().enumerate() {
+        if let Some(session) = tracked.sessions.get(key) {
+            let Some(snap) = &session.snapshot else { continue };
+            let clock = session.clock.anchor();
             out.push(MediaSessionInfo {
                 key: snap.key.clone(),
                 app_id: snap.aumid.clone(),
@@ -1970,13 +2114,13 @@ unsafe fn build_session_info_list(
                 artist: snap.artist.clone(),
                 album_title: snap.album_title.clone(),
                 playback_status: status_kind_label(snap.playback_status).to_string(),
-                is_playing: snap.playback_status == PlaybackStateKind::Playing,
-                is_live: classify_live_stream(&snap),
-                position_ms: snap.position_ms,
-                duration_ms: snap.duration_ms,
+                is_playing: clock.is_playing(),
+                is_live: classify_live_stream(snap),
+                position_ms: clock.position_ms(now),
+                duration_ms: clock.duration_ms(),
                 can_play: snap.can_play,
                 can_pause: snap.can_pause,
-                can_seek: snap.can_seek,
+                can_seek: snap.can_seek && clock.duration_ms() > 0,
                 can_prev: snap.can_prev,
                 can_next: snap.can_next,
                 selected: idx == selected_idx,
@@ -1992,6 +2136,7 @@ unsafe fn execute_confirmed_bridge_command(
     expected_key: Option<&str>,
     action: ConfirmedMediaAction,
     queue: &SignalQueue,
+    tracked: &mut TrackedSessions,
 ) -> MediaCommandOutcome {
     let picked = if let Some(ek) = expected_key {
         active_sessions.iter().find(|(k, _)| k == ek)
@@ -2050,7 +2195,7 @@ unsafe fn execute_confirmed_bridge_command(
     let can_prev = ctrls.IsPreviousEnabled().unwrap_or(false);
     let can_seek = ctrls.IsPlaybackPositionEnabled().unwrap_or(false);
 
-    let seq_before = queue.playback_seq();
+    let seq_before = queue.session_seq(key, SessionSignal::Playback);
     match action {
         ConfirmedMediaAction::Play => {
             if status_before == PlaybackStateKind::Playing {
@@ -2083,7 +2228,7 @@ unsafe fn execute_confirmed_bridge_command(
                 .ok()
                 .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
                 .unwrap_or(false);
-            let _ = queue.wait_for_playback_confirm(seq_before, Duration::from_millis(450));
+            let _ = queue.wait_for_session_signal(key, SessionSignal::Playback, seq_before, Duration::from_millis(450));
             let st = read_status_kind(sess).unwrap_or(status_before);
             let ok = confirm_playback_outcome(native_ok, true, Some(st));
             MediaCommandOutcome {
@@ -2127,7 +2272,7 @@ unsafe fn execute_confirmed_bridge_command(
                 .ok()
                 .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
                 .unwrap_or(false);
-            let _ = queue.wait_for_playback_confirm(seq_before, Duration::from_millis(450));
+            let _ = queue.wait_for_session_signal(key, SessionSignal::Playback, seq_before, Duration::from_millis(450));
             let st = read_status_kind(sess).unwrap_or(status_before);
             let ok = confirm_playback_outcome(native_ok, false, Some(st));
             MediaCommandOutcome {
@@ -2208,25 +2353,35 @@ unsafe fn execute_confirmed_bridge_command(
                     error: Some("Session does not support Seek".to_string()),
                 };
             }
-            let ticks = (ms as i64) * 10_000;
+            let seq = queue.session_seq(key, SessionSignal::Timeline);
+            let ticks = seek_ticks(sess, ms);
             let ok = sess
                 .TryChangePlaybackPositionAsync(ticks)
                 .ok()
                 .and_then(|op| await_async_bounded(&op, Duration::from_millis(900)))
                 .unwrap_or(false);
-            let pos = sess.GetTimelineProperties().ok().and_then(|tl| {
-                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-                let p = tl.Position().map(|t| t.Duration).unwrap_or(0);
-                Some(((p - start).max(0) / 10_000) as u64)
-            });
+            if ok {
+                let _ = queue.wait_for_session_signal(key, SessionSignal::Timeline, seq, Duration::from_millis(200));
+            }
             let st = read_status_kind(sess).unwrap_or(status_before);
+            let mut position_ms = None;
+            if let Some(session) = tracked.sessions.get_mut(key).filter(|_| ok) {
+                let timeline = read_timeline(sess);
+                let now = Instant::now();
+                session.clock.expect_seek(ms, now);
+                let rate = info.PlaybackRate().ok().and_then(|reference| reference.Value().ok());
+                session.clock.update(timeline, st, rate, false, now);
+                if !session.clock.seek_is_pending() {
+                    position_ms = Some(session.clock.anchor().position_ms(now));
+                }
+            }
             MediaCommandOutcome {
                 ok,
                 supported: true,
                 session_key: Some(key.clone()),
                 confirmed_status: status_kind_label(st).to_string(),
                 is_playing: st == PlaybackStateKind::Playing,
-                position_ms: pos,
+                position_ms,
                 error: if ok { None } else { Some("Seek rejected by media session".to_string()) },
             }
         }
@@ -2235,55 +2390,53 @@ unsafe fn execute_confirmed_bridge_command(
 
 unsafe fn subscribe_session(
     sess: GlobalSystemMediaTransportControlsSession,
+    key: &str,
     queue: &SignalQueue,
-    generation: &Arc<AtomicU64>,
 ) -> Option<SubscribedSession> {
+    let live = Arc::new(AtomicBool::new(true));
     let q1 = queue.clone();
+    let live1 = live.clone();
     let media_token = sess
         .MediaPropertiesChanged(&TypedEventHandler::<
             GlobalSystemMediaTransportControlsSession,
             MediaPropertiesChangedEventArgs,
         >::new(move |_, _| {
-            q1.push(MediaCmd::Reconcile);
+            q1.notify_session_changed(&live1, None);
             Ok(())
         }))
         .ok()?;
 
     let q2 = queue.clone();
-    let g2 = generation.clone();
+    let live2 = live.clone();
+    let playback_key = key.to_owned();
     let playback_token = match sess.PlaybackInfoChanged(&TypedEventHandler::<
         GlobalSystemMediaTransportControlsSession,
         PlaybackInfoChangedEventArgs,
-    >::new(move |sender, _| {
-        if let Some(s) = sender.as_ref() {
-            if let Ok(info) = s.GetPlaybackInfo() {
-                if info.PlaybackStatus().ok()
-                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed)
-                {
-                    g2.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-        }
-        q2.notify_playback_changed();
+    >::new(move |_, _| {
+        q2.notify_session_changed(&live2, Some((&playback_key, SessionSignal::Playback)));
         Ok(())
     })) {
         Ok(t) => t,
         Err(_) => {
+            queue.forget_session(&live, key);
             let _ = sess.RemoveMediaPropertiesChanged(media_token);
             return None;
         }
     };
 
     let q3 = queue.clone();
+    let live3 = live.clone();
+    let timeline_key = key.to_owned();
     let timeline_token = match sess.TimelinePropertiesChanged(&TypedEventHandler::<
         GlobalSystemMediaTransportControlsSession,
         TimelinePropertiesChangedEventArgs,
     >::new(move |_, _| {
-        q3.push(MediaCmd::Reconcile);
+        q3.notify_session_changed(&live3, Some((&timeline_key, SessionSignal::Timeline)));
         Ok(())
     })) {
         Ok(t) => t,
         Err(_) => {
+            queue.forget_session(&live, key);
             let _ = sess.RemoveMediaPropertiesChanged(media_token);
             let _ = sess.RemovePlaybackInfoChanged(playback_token);
             return None;
@@ -2292,10 +2445,48 @@ unsafe fn subscribe_session(
 
     Some(SubscribedSession {
         session: sess,
+        key: key.to_owned(),
+        live,
+        queue: queue.clone(),
         media_token,
         playback_token,
         timeline_token,
     })
+}
+
+fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> Option<TimelineSnapshot> {
+    const TICKS_PER_MS: i64 = 10_000;
+    const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+    let timeline = session.GetTimelineProperties().ok()?;
+    let observed_at = Instant::now();
+    let utc_now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    let start = timeline.StartTime().ok()?.Duration;
+    let end = timeline.EndTime().ok()?.Duration;
+    let position = timeline.Position().ok()?.Duration;
+    let source_time = timeline.LastUpdatedTime().ok().and_then(|updated| {
+        let utc_ticks = i64::try_from(utc_now?.as_nanos() / 100).ok()? + UNIX_EPOCH_FILETIME;
+        let ticks = updated.UniversalTime;
+        // Missing dates, malformed dates and large UTC clock shifts cannot define an anchor.
+        let age_ticks = utc_ticks.checked_sub(ticks)?;
+        if !(-TICKS_PER_MS * 1000..=TICKS_PER_MS * 86_400_000).contains(&age_ticks) {
+            return None;
+        }
+        Some((ticks, Duration::from_nanos(age_ticks.max(0) as u64 * 100)))
+    });
+    Some(TimelineSnapshot {
+        position_ms: (position.saturating_sub(start).max(0) / TICKS_PER_MS) as u64,
+        duration_ms: (end.saturating_sub(start).max(0) / TICKS_PER_MS) as u64,
+        observed_at,
+        source_time,
+    })
+}
+
+fn seek_ticks(session: &GlobalSystemMediaTransportControlsSession, position_ms: u64) -> i64 {
+    let start = session.GetTimelineProperties().ok()
+        .and_then(|timeline| timeline.StartTime().ok())
+        .map_or(0, |start| start.Duration);
+    let position = i64::try_from(position_ms).unwrap_or(i64::MAX);
+    start.saturating_add(position.saturating_mul(10_000))
 }
 
 unsafe fn read_session_snapshot(
@@ -2305,6 +2496,29 @@ unsafe fn read_session_snapshot(
     id_cache: &mut IdentityCache,
 ) -> Option<SessionSnapshot> {
     let aumid = sess.SourceAppUserModelId().ok()?.to_string();
+    let (title, artist, album_title, genres) = if let Ok(op) = sess.TryGetMediaPropertiesAsync() {
+        if let Some(props) = await_async_bounded(&op, Duration::from_millis(300)) {
+            let t = props.Title().map(|s| s.to_string()).unwrap_or_default();
+            let a = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+            let al = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+            let mut g_list = Vec::new();
+            if let Ok(gs) = props.Genres() {
+                if let Ok(sz) = gs.Size() {
+                    for gi in 0..sz.min(8) {
+                        if let Ok(gv) = gs.GetAt(gi) {
+                            g_list.push(gv.to_string());
+                        }
+                    }
+                }
+            }
+            (t, a, al, g_list)
+        } else {
+            (String::new(), String::new(), String::new(), Vec::new())
+        }
+    } else {
+        (String::new(), String::new(), String::new(), Vec::new())
+    };
+
     let info = sess.GetPlaybackInfo().ok()?;
     let playback_status = match info.PlaybackStatus().ok()? {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed => PlaybackStateKind::Closed,
@@ -2354,41 +2568,9 @@ unsafe fn read_session_snapshot(
         })
         .unwrap_or((false, false, false, false, false));
 
-    let (has_timeline, position_ms, duration_ms, has_finite_duration) =
-        if let Ok(tl) = sess.GetTimelineProperties() {
-            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
-            let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
-            let dur_ms = ((end - start).max(0) / 10_000) as u64;
-            let pos_ms = ((pos - start).max(0) / 10_000) as u64;
-            let clamped_pos = if dur_ms > 0 { pos_ms.min(dur_ms) } else { pos_ms };
-            (true, clamped_pos, dur_ms, dur_ms > 0)
-        } else {
-            (false, 0, 0, false)
-        };
-
-    let (title, artist, album_title, genres) = if let Ok(op) = sess.TryGetMediaPropertiesAsync() {
-        if let Some(props) = await_async_bounded(&op, Duration::from_millis(300)) {
-            let t = props.Title().map(|s| s.to_string()).unwrap_or_default();
-            let a = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-            let al = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-            let mut g_list = Vec::new();
-            if let Ok(gs) = props.Genres() {
-                if let Ok(sz) = gs.Size() {
-                    for gi in 0..sz.min(8) {
-                        if let Ok(gv) = gs.GetAt(gi) {
-                            g_list.push(gv.to_string());
-                        }
-                    }
-                }
-            }
-            (t, a, al, g_list)
-        } else {
-            (String::new(), String::new(), String::new(), Vec::new())
-        }
-    } else {
-        (String::new(), String::new(), String::new(), Vec::new())
-    };
+    let timeline = read_timeline(sess);
+    let duration_ms = timeline.map_or(0, |sample| sample.duration_ms);
+    let playback_rate = info.PlaybackRate().ok().and_then(|reference| reference.Value().ok());
 
     Some(SessionSnapshot {
         key: key.to_string(),
@@ -2401,16 +2583,17 @@ unsafe fn read_session_snapshot(
         artist,
         album_title,
         genres,
-        position_ms,
         duration_ms,
-        has_timeline,
-        has_finite_duration,
-        can_seek: can_seek_ctrl && has_finite_duration,
+        has_timeline: timeline.is_some(),
+        has_finite_duration: duration_ms > 0,
+        can_seek: can_seek_ctrl,
         can_prev,
         can_next,
         can_play,
         can_pause,
         process_alive,
+        timeline,
+        playback_rate,
     })
 }
 
@@ -2495,7 +2678,7 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
                     let eval = evaluate_session(&snap, cfg, None, is_cur, now);
                     let _ = writeln!(
                         out,
-                        "[{}] SourceAppUserModelId={:?} DisplayName={:?} PlaybackStatus={:?} PlaybackType={:?}\n    Title={:?} Artist={:?} Album={:?}\n    Timeline(has={}, pos={}ms, dur={}ms, finite={}) Controls(seek={}, prev={}, next={}, play={}, pause={})\n    ProcessResolution(alive={:?}, exe_hint={:?}) Score={} Valid={} DecisionReason={}",
+                        "[{}] SourceAppUserModelId={:?} DisplayName={:?} PlaybackStatus={:?} PlaybackType={:?}\n    Title={:?} Artist={:?} Album={:?}\n    Timeline(has={}, pos={}ms, dur={}ms, finite={}, source_time={:?}, rate={:?}) Controls(seek={}, prev={}, next={}, play={}, pause={})\n    ProcessResolution(alive={:?}, exe_hint={:?}) Score={} Valid={} DecisionReason={}",
                         i,
                         snap.aumid,
                         snap.display_name,
@@ -2505,10 +2688,12 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
                         snap.artist,
                         snap.album_title,
                         snap.has_timeline,
-                        snap.position_ms,
+                        snap.timeline.map_or(0, |timeline| timeline.position_ms),
                         snap.duration_ms,
                         snap.has_finite_duration,
-                        snap.can_seek,
+                        snap.timeline.and_then(|timeline| timeline.source_time),
+                        snap.playback_rate,
+                        snap.can_seek && snap.has_finite_duration,
                         snap.can_prev,
                         snap.can_next,
                         snap.can_play,
@@ -2538,11 +2723,8 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
             AppEvent::MediaUpdated {
                 title,
                 artist,
-                is_playing,
+                clock,
                 is_live,
-                has_duration,
-                position_ms,
-                duration_ms,
                 source_app,
                 source_label,
                 session_count,
@@ -2556,11 +2738,11 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
                     idx,
                     title,
                     artist,
-                    is_playing,
+                    clock.is_playing(),
                     is_live,
-                    has_duration,
-                    position_ms,
-                    duration_ms,
+                    clock.duration_ms() > 0,
+                    clock.position_ms(Instant::now()),
+                    clock.duration_ms(),
                     source_app,
                     source_label,
                     session_index + 1,
@@ -2568,7 +2750,7 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
                     artwork.as_ref().map(|a| a.len()).unwrap_or(0)
                 );
             }
-            AppEvent::MediaCleared => {
+            AppEvent::MediaCleared { .. } => {
                 let _ = writeln!(out, "  ev[{}]: MediaCleared", idx);
             }
             _ => {}
@@ -2582,6 +2764,37 @@ pub fn diagnose_live_gsmtc_sessions(cfg: &MediaConfig) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn playback_callbacks_only_confirm_their_own_live_session() {
+        let queue = SignalQueue::default();
+        let old = AtomicBool::new(true);
+        let current = AtomicBool::new(true);
+        queue.notify_session_changed(&old, Some(("old", SessionSignal::Playback)));
+        assert_eq!(queue.session_seq("old", SessionSignal::Playback), 1);
+        assert_eq!(queue.session_seq("current", SessionSignal::Playback), 0);
+        assert!(queue.wait_and_drain(Duration::ZERO).1);
+        queue.forget_session(&old, "old");
+        queue.notify_session_changed(&old, Some(("old", SessionSignal::Playback)));
+        assert!(!queue.wait_and_drain(Duration::ZERO).1);
+        queue.notify_session_changed(&current, Some(("current", SessionSignal::Playback)));
+        assert_eq!(queue.session_seq("old", SessionSignal::Playback), 0);
+        assert_eq!(queue.session_seq("current", SessionSignal::Playback), 1);
+    }
+
+    #[test]
+    fn pending_scrub_positions_coalesce_without_crossing_other_commands() {
+        let queue = SignalQueue::default();
+        queue.push(MediaCmd::SeekMs(None, 1_000));
+        queue.push(MediaCmd::SeekMs(None, 2_000));
+        queue.push(MediaCmd::PlayPause(None));
+        queue.push(MediaCmd::SeekMs(None, 3_000));
+        let (commands, _, _) = queue.wait_and_drain(Duration::ZERO);
+        assert!(matches!(
+            commands.as_slice(),
+            [MediaCmd::SeekMs(None, 2_000), MediaCmd::PlayPause(None), MediaCmd::SeekMs(None, 3_000)]
+        ));
+    }
+
     fn base_snap(key: &str, aumid: &str, status: PlaybackStateKind) -> SessionSnapshot {
         SessionSnapshot {
             key: key.to_string(),
@@ -2594,7 +2807,6 @@ mod tests {
             artist: "M83".to_string(),
             album_title: "Hurry Up, We're Dreaming".to_string(),
             genres: vec![],
-            position_ms: 42_000,
             duration_ms: 244_000,
             has_timeline: true,
             has_finite_duration: true,
@@ -2604,6 +2816,8 @@ mod tests {
             can_play: true,
             can_pause: true,
             process_alive: Some(true),
+            timeline: None,
+            playback_rate: None,
         }
     }
 
@@ -2775,6 +2989,25 @@ mod tests {
     }
 
     #[test]
+    fn manual_selection_of_paused_session_persists_while_another_session_plays() {
+        let cfg = MediaConfig::default();
+        let now = Instant::now();
+        let paused = base_snap("spotify#0", "Spotify.exe", PlaybackStateKind::Paused);
+        let playing = base_snap("chrome#0", "Chrome", PlaybackStateKind::Playing);
+        let sessions = [paused, playing.clone()];
+        let mut registry = SessionRegistry::new();
+        registry.select_key(Some("spotify#0".into()));
+
+        let ranked = registry.reconcile(&sessions, Some("chrome#0"), &cfg, now);
+        assert_eq!(ranked.valid[ranked.selected_index].key, "spotify#0");
+
+        let remaining = [playing];
+        let ranked = registry.reconcile(&remaining, Some("chrome#0"), &cfg, now);
+        assert_eq!(ranked.valid[ranked.selected_index].key, "chrome#0");
+        assert!(!registry.selected_by_user);
+    }
+
+    #[test]
     fn whatsapp_active_playback_and_unknown_duration_media() {
         let cfg = MediaConfig::default();
         let now = Instant::now();
@@ -2878,11 +3111,8 @@ mod tests {
             active: true,
             title: "Stale Track".into(),
             artist: "Stale Artist".into(),
-            is_playing: true,
+            clock: PlaybackAnchor::fixed(12_000, 0, true),
             is_live: true,
-            has_duration: false,
-            position_ms: 12000,
-            duration_ms: 0,
             source_app: "stale.exe".into(),
             source_label: "Stale".into(),
             source_icon_hash: 99,
