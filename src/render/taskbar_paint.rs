@@ -766,7 +766,7 @@ impl TaskbarPainter {
                     );
                     // Mini Play/Pause + Next glyphs
                     let pp_x = rx + mw - 30.0;
-                    self.draw_play_pause_glyph(ctx, pp_x, cy, activity.media.is_playing);
+                    self.draw_play_pause_glyph(ctx, pp_x, cy, activity.media.clock.is_playing());
                     hit_regions.push(TaskbarHitRegion {
                         x: pp_x - 10.0,
                         y: pill_r.top,

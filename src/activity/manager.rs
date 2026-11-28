@@ -938,7 +938,7 @@ mod tests {
         cfg.smart.notifications.privacy_mode = NotificationPrivacyMode::HideBody;
         let mut mgr = ActivityManager::new();
         mgr.media.active = true;
-        mgr.media.is_playing = true;
+        mgr.media.clock = crate::modules::media::PlaybackAnchor::fixed(0, 0, true);
         mgr.timer.state = TimerState::Running;
         let t0 = Instant::now();
 
@@ -985,7 +985,7 @@ mod tests {
         mgr.in_fullscreen_game = false;
         mgr.gaming_hidden = false;
         assert_eq!(mgr.resolve_layout(&cfg), (IslandState::Split, ActivityKind::Timer, Some(ActivityKind::Media)));
-        assert!(mgr.media.active && mgr.media.is_playing);
+        assert!(mgr.media.active && mgr.media.clock.is_playing());
         assert_eq!(mgr.timer.state, TimerState::Running);
 
         // Test privacy HideBody masking

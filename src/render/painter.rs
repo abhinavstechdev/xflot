@@ -11,6 +11,7 @@ use crate::render::liquid_glass::{
     GlassDrawRequest, GlassEdgeMode, LiquidGlassEngine, ResolvedQualityTier,
 };
 use crate::render::theme::{rgba, ThemeTokens};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use windows::core::{w, Interface, Result};
@@ -73,6 +74,8 @@ pub struct Painter {
     pub(super) launcher_bitmaps: HashMap<u64, ID2D1Bitmap>,
     notif_icon_hash: u64,
     notif_icon_bitmap: Option<ID2D1Bitmap>,
+    media_position_ms: u64,
+    media_times: RefCell<(MediaTimeText, MediaTimeText)>,
 }
 
 impl Painter {
@@ -181,6 +184,8 @@ impl Painter {
                 launcher_bitmaps: HashMap::new(),
                 notif_icon_hash: 0,
                 notif_icon_bitmap: None,
+                media_position_ms: 0,
+                media_times: RefCell::default(),
             })
         }
     }
@@ -394,11 +399,13 @@ impl Painter {
         cfg: &Config,
         anim: &mut AnimationEngine,
         activity: &ActivityManager,
+        media_position_ms: u64,
         canvas_w_dip: f32,
         hit_regions: &mut Vec<HitRegion>,
         mut glass: Option<(&mut LiquidGlassEngine, (i32, i32), ResolvedQualityTier)>,
     ) -> Result<(CapsuleRect, Option<CapsuleRect>)> {
         hit_regions.clear();
+        self.media_position_ms = media_position_ms;
         self.sync_artwork(dev, activity);
         self.sync_shelf_bitmaps(dev, activity);
         self.sync_notif_icon(dev, activity);
@@ -1010,7 +1017,7 @@ impl Painter {
                     ctx,
                     wave_right,
                     row_cy,
-                    activity.media.active && activity.media.is_playing,
+                    activity.media.active && activity.media.clock.is_playing(),
                     anim.waveform_phase,
                     9.0,
                     2.0,
@@ -1057,7 +1064,7 @@ impl Painter {
 
                 // Subtle playback progress indicator along the lower inner rim
                 if activity.media.active {
-                    self.draw_compact_progress(ctx, cap, activity, anim, tokens, alpha);
+                    self.draw_compact_progress(ctx, cap, activity, tokens, alpha);
                 }
             }
             ActivityKind::Timer => {
@@ -4134,7 +4141,7 @@ impl Painter {
             let overflows = title_w > text_avail_w + 2.0;
             anim.needs_marquee_tick = overflows
                 && settled_exp
-                && activity.media.is_playing
+                && activity.media.clock.is_playing()
                 && !cfg.reduced_motion
                 && !cfg.ultra_low_resource;
 
@@ -4197,7 +4204,7 @@ impl Painter {
                 ctx,
                 wave_x,
                 wave_cy,
-                activity.media.active && activity.media.is_playing,
+                activity.media.active && activity.media.clock.is_playing(),
                 anim.waveform_phase,
                 wave_amp,
                 2.0,
@@ -4207,7 +4214,7 @@ impl Painter {
 
             // Compact subtle bottom progress indicator fading out cleanly as island opens
             if c_prog_a > 0.02 {
-                self.draw_compact_progress(ctx, cap, activity, anim, tokens, c_prog_a);
+                self.draw_compact_progress(ctx, cap, activity, tokens, c_prog_a);
             }
 
             if exp_a > 0.02 {
@@ -4217,9 +4224,9 @@ impl Painter {
                     format!(
                         "{} · {}",
                         activity.media.source_label,
-                        if activity.media.is_playing { "Playing" } else { "Paused" }
+                        if activity.media.clock.is_playing() { "Playing" } else { "Paused" }
                     )
-                } else if activity.media.is_playing {
+                } else if activity.media.clock.is_playing() {
                     "Playing".to_string()
                 } else {
                     "Paused".to_string()
@@ -4274,26 +4281,26 @@ impl Painter {
         // Row 3: Surface-tension Progress & Seeking Bar
         let m = MediaExpandedMetrics::default();
         let prog_y = e_art_y + target_art_sz + m.art_to_prog;
-        let is_live = activity.media.active && activity.media.is_playing && activity.media.is_live;
-        let has_dur = activity.media.active && activity.media.has_duration && activity.media.duration_ms > 0;
-        let left_time = if !activity.media.active {
-            "0:00".to_string()
+        let is_live = activity.media.active && activity.media.clock.is_playing() && activity.media.is_live;
+        let duration_ms = activity.media.clock.duration_ms();
+        let has_dur = activity.media.active && duration_ms > 0;
+        let (elapsed, total) = if !activity.media.active {
+            (MediaTime::Seconds(0), MediaTime::Seconds(0))
         } else if is_live {
-            "LIVE".to_string()
-        } else if has_dur || activity.media.position_ms > 0 {
-            fmt_duration_ms(activity.media.position_ms)
-        } else {
-            "--:--".to_string()
-        };
-        let right_time = if !activity.media.active {
-            "0:00".to_string()
-        } else if is_live {
-            "Stream".to_string()
+            (MediaTime::Live, MediaTime::Stream)
         } else if has_dur {
-            fmt_duration_ms(activity.media.duration_ms)
+            (MediaTime::Seconds(self.media_position_ms / 1000), MediaTime::Seconds(duration_ms / 1000))
         } else {
-            "--:--".to_string()
+            let elapsed = if self.media_position_ms > 0 {
+                MediaTime::Seconds(self.media_position_ms / 1000)
+            } else {
+                MediaTime::Unknown
+            };
+            (elapsed, MediaTime::Unknown)
         };
+        let mut times = self.media_times.borrow_mut();
+        times.0.set(elapsed);
+        times.1.set(total);
 
         let time_w = 36.0;
         let bar_x = cap.x + pad + time_w + 6.0;
@@ -4307,10 +4314,10 @@ impl Painter {
             2.0
         };
 
-        self.draw_text(
+        self.draw_wide_text(
             ctx,
             &self.fmt_small,
-            &left_time,
+            &times.0.wide,
             D2D_RECT_F {
                 left: cap.x + pad,
                 top: prog_y - 2.0,
@@ -4323,10 +4330,10 @@ impl Painter {
                 mul_alpha(tokens.text_secondary, exp_a)
             },
         );
-        self.draw_text(
+        self.draw_wide_text(
             ctx,
             &self.fmt_small,
-            &right_time,
+            &times.1.wide,
             D2D_RECT_F {
                 left: bar_x + bar_w + 8.0,
                 top: prog_y - 2.0,
@@ -4357,7 +4364,7 @@ impl Painter {
         } else if is_live {
             1.0
         } else if has_dur {
-            anim.progress_smooth.value.clamp(0.0, 1.0)
+            activity.media.clock.progress(self.media_position_ms)
         } else {
             0.0
         };
@@ -4391,7 +4398,7 @@ impl Painter {
                 );
                 if anim.seek_popup.value > 0.05 {
                     let pop_a = exp_a * anim.seek_popup.value.clamp(0.0, 1.0);
-                    self.draw_floating_pill(ctx, thumb_x, bar_cy - 18.0, &left_time, tokens, pop_a);
+                    self.draw_floating_pill(ctx, thumb_x, bar_cy - 18.0, &times.0.text, tokens, pop_a);
                 }
             }
         }
@@ -4696,7 +4703,7 @@ impl Painter {
             if let Some(hov) = activity.hovered_action {
                 let tip = match hov {
                     HitAction::MediaPrev => Some("Previous"),
-                    HitAction::MediaPlayPause => Some(if activity.media.is_playing { "Pause" } else { "Play" }),
+                    HitAction::MediaPlayPause => Some(if activity.media.clock.is_playing() { "Pause" } else { "Play" }),
                     HitAction::MediaNext => Some("Next"),
                     HitAction::ToggleMute => Some(if activity.volume_muted { "Unmute" } else { "Mute" }),
                     HitAction::MediaLaunchSource => Some("Open Player"),
@@ -5579,19 +5586,18 @@ impl Painter {
         ctx: &ID2D1DeviceContext,
         cap: &CapsuleRect,
         activity: &ActivityManager,
-        anim: &AnimationEngine,
         tokens: &ThemeTokens,
         alpha: f32,
     ) {
-        let is_live = activity.media.is_playing && activity.media.is_live;
-        let has_dur = activity.media.has_duration && activity.media.duration_ms > 0;
+        let is_live = activity.media.clock.is_playing() && activity.media.is_live;
+        let has_dur = activity.media.clock.duration_ms() > 0;
         if !is_live && !has_dur {
             return;
         }
         let frac = if is_live {
             1.0
         } else {
-            anim.progress_smooth.value.clamp(0.0, 1.0)
+            activity.media.clock.progress(self.media_position_ms)
         };
         let inset = cap.radius.max(14.0);
         let bar_x = cap.x + inset;
@@ -5715,10 +5721,21 @@ impl Painter {
         rect: D2D_RECT_F,
         color: D2D1_COLOR_F,
     ) {
-        self.brush.SetColor(&color);
         let wide: Vec<u16> = text.encode_utf16().collect();
+        self.draw_wide_text(ctx, fmt, &wide, rect, color);
+    }
+
+    unsafe fn draw_wide_text(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        fmt: &IDWriteTextFormat,
+        wide: &[u16],
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        self.brush.SetColor(&color);
         ctx.DrawText(
-            &wide,
+            wide,
             fmt,
             &rect,
             &self.brush,
@@ -7440,11 +7457,40 @@ pub(super) fn mul_alpha(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     c
 }
 
-fn fmt_duration_ms(ms: u64) -> String {
-    let total_s = ms / 1000;
-    let m = total_s / 60;
-    let s = total_s % 60;
-    format!("{}:{:02}", m, s)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaTime {
+    Seconds(u64),
+    Unknown,
+    Live,
+    Stream,
+}
+
+#[derive(Default)]
+struct MediaTimeText {
+    value: Option<MediaTime>,
+    text: String,
+    wide: Vec<u16>,
+}
+
+impl MediaTimeText {
+    fn set(&mut self, value: MediaTime) {
+        if self.value == Some(value) {
+            return;
+        }
+        self.value = Some(value);
+        self.text.clear();
+        match value {
+            MediaTime::Seconds(seconds) => {
+                use std::fmt::Write;
+                let _ = write!(self.text, "{}:{:02}", seconds / 60, seconds % 60);
+            }
+            MediaTime::Unknown => self.text.push_str("--:--"),
+            MediaTime::Live => self.text.push_str("LIVE"),
+            MediaTime::Stream => self.text.push_str("Stream"),
+        }
+        self.wide.clear();
+        self.wide.extend(self.text.encode_utf16());
+    }
 }
 
 fn fmt_short_duration(secs: u64) -> String {

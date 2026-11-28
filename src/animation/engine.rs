@@ -67,7 +67,6 @@ pub struct AnimationEngine {
     pub art_slide: Spring,
     pub title_reveal: Spring,
     pub press_scale: Spring,
-    pub progress_smooth: Spring,
     pub volume_smooth: Spring,
     pub seek_hover: Spring,
     pub vol_hover: Spring,
@@ -135,7 +134,6 @@ impl AnimationEngine {
             art_slide: Spring::new(0.0, 300.0, 0.80).with_epsilon(0.1),
             title_reveal: Spring::new(0.0, 310.0, 0.82).with_epsilon(0.08),
             press_scale: Spring::new(1.0, 460.0, 0.70).with_epsilon(0.003),
-            progress_smooth: Spring::new(0.0, 280.0, 0.90).with_epsilon(0.001),
             volume_smooth: Spring::new(0.5, 340.0, 0.86).with_epsilon(0.002),
             seek_hover: Spring::new(0.0, 360.0, 0.85).with_epsilon(0.01),
             vol_hover: Spring::new(0.0, 360.0, 0.85).with_epsilon(0.01),
@@ -310,7 +308,6 @@ impl AnimationEngine {
         active |= self.art_slide.step(dt, speed, rm);
         active |= self.title_reveal.step(dt, speed, rm);
         active |= self.press_scale.step(dt, speed, rm);
-        active |= self.progress_smooth.step(dt, speed, rm);
         active |= self.volume_smooth.step(dt, speed, rm);
         active |= self.seek_hover.step(dt, speed, rm);
         active |= self.vol_hover.step(dt, speed, rm);
@@ -391,7 +388,6 @@ impl AnimationEngine {
             || !self.art_slide.is_settled()
             || !self.title_reveal.is_settled()
             || !self.press_scale.is_settled()
-            || !self.progress_smooth.is_settled()
             || !self.volume_smooth.is_settled()
             || !self.seek_hover.is_settled()
             || !self.vol_hover.is_settled()

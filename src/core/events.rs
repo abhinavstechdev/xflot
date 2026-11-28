@@ -49,14 +49,12 @@ pub enum MediaSourceKind {
 pub enum AppEvent {
     /// Media session updated
     MediaUpdated {
+        controller_id: u64,
         session_key: String,
         title: String,
         artist: String,
-        is_playing: bool,
+        clock: crate::modules::media::PlaybackAnchor,
         is_live: bool,
-        has_duration: bool,
-        position_ms: u64,
-        duration_ms: u64,
         source_app: String,
         source_label: String,
         source_kind: MediaSourceKind,
@@ -69,9 +67,9 @@ pub enum AppEvent {
         can_next: bool,
         artwork: Option<Vec<u8>>,
     },
-    MediaCleared,
+    MediaCleared { controller_id: u64 },
     /// Native playback command was rejected, unsupported, or failed confirmation
-    MediaCommandFailed,
+    MediaCommandFailed { controller_id: u64 },
     /// Decoded PBGRA thumbnail/icon ready for a staged File Shelf item
     ShelfThumbReady {
         item_id: u64,
