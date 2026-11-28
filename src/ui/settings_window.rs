@@ -60,6 +60,7 @@ enum SettingsCategory {
     ScreenshotCompat = 8,
     Diagnostics = 9,
     AiBridge = 10,
+    Installation = 11,
 }
 
 #[derive(Clone)]
@@ -160,6 +161,29 @@ enum SettingAction {
     BridgeDeleteWidget(String),
     BridgeResetPerms,
     BridgeClearAudit,
+    InstSelectScope(crate::installer::manifest::InstallScope),
+    InstToggleLaunchAfter,
+    InstToggleDesktopShortcut,
+    InstInstallOrUpdate,
+    InstRepair,
+    InstUninstall,
+    InstCheckUpdates,
+    InstInstallLocalBuild,
+    InstRollback,
+    InstAddPath,
+    InstRemovePath,
+    InstOpenDir,
+    InstCopyPath,
+    InstRunDoctor,
+    InstToggleStartup,
+    InstSelectAiClient(usize),
+    InstToggleAuthorizeConfigEdit,
+    InstConfigureAiClient,
+    InstCopyMcpConfig,
+    InstTestAiClient,
+    InstDisconnectAiClient,
+    InstRepairAiClient,
+    InstOpenAiConfigFile,
     ResetDefaults,
     Close,
 }
@@ -202,6 +226,13 @@ struct SettingsState {
     bridge_snap: AiBridgeUiSnapshot,
     selected_bridge_client_idx: usize,
     bridge_status_banner: Option<String>,
+    install_state: crate::installer::ops::DetectedInstallState,
+    install_scope: crate::installer::manifest::InstallScope,
+    install_launch_after: bool,
+    install_desktop_shortcut: bool,
+    install_status_banner: Option<String>,
+    selected_ai_client_idx: usize,
+    ai_config_authorized: bool,
     last_edit_at: Option<std::time::Instant>,
     closed: bool,
 }
@@ -338,9 +369,22 @@ impl SettingsWindow {
                 bridge_snap: AiBridgeUiSnapshot::default(),
                 selected_bridge_client_idx: 0,
                 bridge_status_banner: None,
+                install_state: {
+                    let st = crate::installer::detect_installation_state(None, None);
+                    st
+                },
+                install_scope: crate::installer::manifest::InstallScope::CurrentUser,
+                install_launch_after: false,
+                install_desktop_shortcut: false,
+                install_status_banner: None,
+                selected_ai_client_idx: 0,
+                ai_config_authorized: false,
                 last_edit_at: None,
                 closed: false,
             }));
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.install_scope = s.install_state.scope;
+            }
 
             let raw_rc = Rc::into_raw(state.clone());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_rc as isize);
@@ -410,6 +454,38 @@ impl SettingsWindow {
             let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(self.hwnd);
         }
+    }
+
+    pub fn select_category_by_name(&mut self, name: &str) {
+        let cat = match name.trim().to_ascii_lowercase().as_str() {
+            "installation" | "install" => SettingsCategory::Installation,
+            "ai_bridge" | "bridge" | "ai" => SettingsCategory::AiBridge,
+            "studio" | "glass" => SettingsCategory::GlassStudio,
+            "taskbar" => SettingsCategory::Taskbar,
+            "behavior" => SettingsCategory::Behavior,
+            "auto_hide" | "autohide" => SettingsCategory::AutoHide,
+            "modules" => SettingsCategory::ModulesPerf,
+            "system" => SettingsCategory::SystemMon,
+            "activity" => SettingsCategory::SmartActivities,
+            "capture" => SettingsCategory::ScreenshotCompat,
+            "diag" | "diagnostics" => SettingsCategory::Diagnostics,
+            _ => SettingsCategory::Appearance,
+        };
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.category = cat;
+            if cat == SettingsCategory::Installation {
+                s.install_state = crate::installer::detect_installation_state(None, None);
+            }
+            let bx = 18.0 + (cat as usize) as f32 * (55.0 + 3.0);
+            s.cat_portal.select(
+                cat as usize,
+                IndicatorRect { x: bx, y: 54.0, w: 55.0, h: 30.0, radius: 15.0 },
+                true,
+                1.0,
+            );
+            s.render();
+        }
+        self.focus();
     }
 
     pub fn select_studio_and_export(&self, path: &str) {
@@ -628,7 +704,7 @@ impl SettingsState {
             self.draw_btn("Reset Defaults", 514.0, 16.0, 114.0, 28.0, false, &tokens, SettingAction::ResetDefaults);
             self.draw_btn("Done", 636.0, 16.0, 72.0, 28.0, true, &tokens, SettingAction::Close);
 
-            // Category Selector Bar with Portal Transformation (11 tabs)
+            // Category Selector Bar with Portal Transformation (12 tabs)
             let cats = [
                 (SettingsCategory::Appearance, "Island"),
                 (SettingsCategory::GlassStudio, "Studio"),
@@ -641,12 +717,13 @@ impl SettingsState {
                 (SettingsCategory::ScreenshotCompat, "Capture"),
                 (SettingsCategory::Diagnostics, "Diag"),
                 (SettingsCategory::AiBridge, "AI Bridge"),
+                (SettingsCategory::Installation, "Install"),
             ];
             let cat_track_x = 18.0;
             let cat_track_y = 54.0;
-            let cat_w = 60.0;
+            let cat_w = 55.0;
             let cat_h = 30.0;
-            let cat_gap = 3.2;
+            let cat_gap = 3.0;
             self.draw_recessed_track(cat_track_x - 3.0, cat_track_y - 3.0, 698.0, cat_h + 6.0, 18.0);
             for (i, (c, _)) in cats.iter().enumerate() {
                 let bx = cat_track_x + i as f32 * (cat_w + cat_gap);
@@ -697,6 +774,7 @@ impl SettingsState {
                 SettingsCategory::ScreenshotCompat => self.render_screenshot_compat(&ctx, &tokens),
                 SettingsCategory::Diagnostics => self.render_diagnostics(&ctx, &tokens),
                 SettingsCategory::AiBridge => self.render_ai_bridge(&tokens),
+                SettingsCategory::Installation => self.render_installation(&tokens),
             }
 
             // Persistent Footer Telemetry Bar
@@ -1992,6 +2070,196 @@ impl SettingsState {
         }
     }
 
+    unsafe fn render_installation(&mut self, tokens: &ThemeTokens) {
+        use crate::core::version::BuildMetadata;
+        use crate::installer::ai_clients::{client_config_path, generate_snippet_for_client, preferred_mcp_command, resolve_installed_cli_path};
+        use crate::installer::manifest::InstallScope;
+        use crate::installer::ops::RecommendedAction;
+
+        let st = self.install_state.clone();
+        let cur = BuildMetadata::current();
+
+        let status_lbl = if st.installed {
+            format!("Installed ({})", st.scope.label())
+        } else {
+            "Not Installed Globally".into()
+        };
+        let integrity_lbl = st
+            .integrity
+            .as_ref()
+            .map(|r| if r.valid { "OK" } else { "Corrupted" })
+            .unwrap_or("Pending");
+        let path_lbl = if st.path_configured { "On PATH" } else { "Not on PATH" };
+        let mcp_lbl = if st.installed && st.cli_dir.join("xflot.exe").exists() {
+            "MCP Ready"
+        } else if resolve_installed_cli_path().is_some() {
+            "MCP Ready"
+        } else {
+            "MCP Pending"
+        };
+        let line1 = format!(
+            "Status: {} · Integrity: {} · Startup: {} · CLI: {} · {}",
+            status_lbl,
+            integrity_lbl,
+            if st.startup_registered { "Enabled" } else { "Off" },
+            path_lbl,
+            mcp_lbl
+        );
+        self.draw_txt(&self.fmt_label, &line1, 24.0, 94.0, 708.0, 112.0, tokens.text_primary);
+
+        let inst_ver = st
+            .installed_build
+            .as_ref()
+            .map(|b| format!("v{} (Build {})", b.semver, b.build_number))
+            .unwrap_or_else(|| "None".into());
+        let avail_ver = st
+            .available_local_build
+            .as_ref()
+            .map(|(_, b)| format!("v{} (Build {})", b.semver, b.build_number))
+            .unwrap_or_else(|| format!("v{} (Build {})", cur.semver, cur.build_number));
+        let line2 = format!(
+            "Installed: {} · Running: v{} (Build {}) · Available Local: {} · {}",
+            inst_ver,
+            cur.semver,
+            cur.build_number,
+            avail_ver,
+            st.recommended_action.description()
+        );
+        self.draw_txt(&self.fmt_label, &line2, 24.0, 114.0, 708.0, 132.0, tokens.text_secondary);
+
+        let line3 = format!("Location: {} (Last update epoch: {})", st.install_dir.display(), st.last_updated_epoch.unwrap_or(0));
+        self.draw_txt(&self.fmt_label, &line3, 24.0, 134.0, 708.0, 152.0, tokens.text_secondary);
+
+        // Scope & install options
+        self.draw_btn(
+            "Current User (Recommended)",
+            24.0, 156.0, 198.0, 24.0,
+            self.install_scope == InstallScope::CurrentUser,
+            tokens,
+            SettingAction::InstSelectScope(InstallScope::CurrentUser),
+        );
+        self.draw_btn(
+            "All Users (Program Files)",
+            228.0, 156.0, 184.0, 24.0,
+            self.install_scope == InstallScope::AllUsers,
+            tokens,
+            SettingAction::InstSelectScope(InstallScope::AllUsers),
+        );
+        self.draw_btn(
+            if self.install_launch_after { "Launch After: On" } else { "Launch After: Off" },
+            420.0, 156.0, 134.0, 24.0,
+            self.install_launch_after,
+            tokens,
+            SettingAction::InstToggleLaunchAfter,
+        );
+        self.draw_btn(
+            if self.install_desktop_shortcut { "Desktop Icon: On" } else { "Desktop Icon: Off" },
+            560.0, 156.0, 140.0, 24.0,
+            self.install_desktop_shortcut,
+            tokens,
+            SettingAction::InstToggleDesktopShortcut,
+        );
+
+        // Primary dynamic lifecycle action bar
+        let primary_lbl = match st.recommended_action {
+            RecommendedAction::Install => "Install Globally",
+            RecommendedAction::Update => "Update Build",
+            RecommendedAction::Repair => "Repair Install",
+            RecommendedAction::SameBuild => "Reinstall Build",
+            RecommendedAction::Downgrade => "Downgrade",
+        };
+        self.draw_btn(primary_lbl, 24.0, 188.0, 126.0, 26.0, true, tokens, SettingAction::InstInstallOrUpdate);
+        self.draw_btn("Check Updates", 156.0, 188.0, 108.0, 26.0, false, tokens, SettingAction::InstCheckUpdates);
+        self.draw_btn("Local Build", 270.0, 188.0, 100.0, 26.0, false, tokens, SettingAction::InstInstallLocalBuild);
+        self.draw_btn("Repair", 376.0, 188.0, 76.0, 26.0, false, tokens, SettingAction::InstRepair);
+        self.draw_btn("Rollback", 458.0, 188.0, 86.0, 26.0, st.has_backup, tokens, SettingAction::InstRollback);
+        self.draw_btn("Uninstall", 550.0, 188.0, 150.0, 26.0, false, tokens, SettingAction::InstUninstall);
+
+        // PATH, Folder, Diagnostics, Startup bar
+        self.draw_btn("Add CLI to PATH", 24.0, 220.0, 118.0, 24.0, st.path_configured, tokens, SettingAction::InstAddPath);
+        self.draw_btn("Remove PATH", 148.0, 220.0, 102.0, 24.0, false, tokens, SettingAction::InstRemovePath);
+        self.draw_btn("Open Folder", 256.0, 220.0, 102.0, 24.0, false, tokens, SettingAction::InstOpenDir);
+        self.draw_btn("Copy Path", 364.0, 220.0, 92.0, 24.0, false, tokens, SettingAction::InstCopyPath);
+        self.draw_btn("Run Doctor", 462.0, 220.0, 104.0, 24.0, false, tokens, SettingAction::InstRunDoctor);
+        self.draw_btn(
+            if st.startup_registered { "Startup: On" } else { "Startup: Off" },
+            572.0, 220.0, 128.0, 24.0,
+            st.startup_registered,
+            tokens,
+            SettingAction::InstToggleStartup,
+        );
+
+        let banner = self
+            .install_status_banner
+            .clone()
+            .unwrap_or_else(|| "Notes, tasks, focus history, widgets, presets, settings, and AI permissions stay in %APPDATA%\\xflot.".into());
+        self.draw_txt(&self.fmt_label, &banner, 24.0, 248.0, 708.0, 268.0, tokens.accent);
+
+        // AI Client Integration Detector & Manager
+        self.draw_txt(
+            &self.fmt_label,
+            "AI Client Integration (Detected Clients · Existing MCP Servers Preserved)",
+            24.0, 274.0, 708.0, 292.0, tokens.text_primary,
+        );
+
+        let clients = st.ai_clients;
+        let sel = self.selected_ai_client_idx.min(clients.len().saturating_sub(1));
+        for (i, cl) in clients.iter().take(5).enumerate() {
+            let cx = 24.0 + i as f32 * 136.0;
+            let short = match cl.kind {
+                crate::installer::ai_clients::AiClientKind::Antigravity => "Antigravity",
+                crate::installer::ai_clients::AiClientKind::Codex => "Codex",
+                crate::installer::ai_clients::AiClientKind::OpenCode => "OpenCode",
+                crate::installer::ai_clients::AiClientKind::ClaudeCode => "Claude Code",
+                crate::installer::ai_clients::AiClientKind::VsCode => "VS Code",
+            };
+            let badge = if cl.xflot_configured {
+                format!("{} (MCP)", short)
+            } else if cl.client_installed {
+                format!("{} *", short)
+            } else {
+                short.to_string()
+            };
+            self.draw_btn(&badge, cx, 296.0, 130.0, 25.0, i == sel, tokens, SettingAction::InstSelectAiClient(i));
+        }
+
+        if let Some(cl) = clients.get(sel) {
+            let cfg_p = client_config_path(cl.kind);
+            let cmd_str = preferred_mcp_command(st.path_configured, resolve_installed_cli_path().as_deref());
+            let info1 = format!(
+                "{} — {} | Config: {}",
+                cl.kind.label(),
+                cl.status_summary,
+                cfg_p.display()
+            );
+            let info2 = format!(
+                "Configured Cmd: {} | MCP Launch: {} mcp serve --client {}",
+                cl.command_configured.as_deref().unwrap_or("Not yet linked"),
+                cmd_str,
+                cl.kind.id()
+            );
+            self.draw_txt(&self.fmt_label, &info1, 24.0, 328.0, 708.0, 346.0, tokens.text_primary);
+            self.draw_txt(&self.fmt_label, &info2, 24.0, 348.0, 708.0, 366.0, tokens.text_secondary);
+
+            self.draw_btn(
+                if self.ai_config_authorized { "[x] Authorized Edit" } else { "[ ] Authorize Edit" },
+                24.0, 374.0, 134.0, 25.0,
+                self.ai_config_authorized,
+                tokens,
+                SettingAction::InstToggleAuthorizeConfigEdit,
+            );
+            self.draw_btn("Configure", 164.0, 374.0, 90.0, 25.0, cl.xflot_configured, tokens, SettingAction::InstConfigureAiClient);
+            self.draw_btn("Copy Config", 260.0, 374.0, 96.0, 25.0, false, tokens, SettingAction::InstCopyMcpConfig);
+            self.draw_btn("Test MCP", 362.0, 374.0, 86.0, 25.0, false, tokens, SettingAction::InstTestAiClient);
+            self.draw_btn("Repair", 454.0, 374.0, 72.0, 25.0, false, tokens, SettingAction::InstRepairAiClient);
+            self.draw_btn("Disconnect", 532.0, 374.0, 86.0, 25.0, false, tokens, SettingAction::InstDisconnectAiClient);
+            self.draw_btn("Open File", 624.0, 374.0, 78.0, 25.0, false, tokens, SettingAction::InstOpenAiConfigFile);
+
+            let preview = generate_snippet_for_client(cl.kind, &cmd_str).replace('\n', "  ");
+            self.draw_txt(&self.fmt_label, &preview, 24.0, 406.0, 706.0, 480.0, tokens.text_secondary);
+        }
+    }
+
     unsafe fn draw_recessed_track(&self, x: f32, y: f32, w: f32, h: f32, r: f32) {
         self.brush.SetColor(&rgba(255, 255, 255, 0.045));
         self.dev.d2d_context.FillRoundedRectangle(
@@ -2610,6 +2878,249 @@ impl SettingsState {
                 self.render();
                 return;
             }
+            SettingAction::InstSelectScope(sc) => {
+                self.install_scope = sc;
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleLaunchAfter => {
+                self.install_launch_after = !self.install_launch_after;
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleDesktopShortcut => {
+                self.install_desktop_shortcut = !self.install_desktop_shortcut;
+                self.render();
+                return;
+            }
+            SettingAction::InstCheckUpdates => {
+                self.install_state = crate::installer::detect_installation_state(None, None);
+                self.install_status_banner = Some(format!(
+                    "Checked local build: {} ({})",
+                    self.install_state.candidate_build.display_version_build(),
+                    self.install_state.recommended_action.description()
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::InstInstallOrUpdate | SettingAction::InstInstallLocalBuild => {
+                self.trigger_settings_install_or_update(false);
+                self.render();
+                return;
+            }
+            SettingAction::InstRepair => {
+                self.trigger_settings_install_or_update(true);
+                self.render();
+                return;
+            }
+            SettingAction::InstRollback => {
+                let dir = self.install_state.install_dir.clone();
+                let running_here = std::env::current_exe()
+                    .ok()
+                    .map(|p| {
+                        crate::installer::windows_env::normalize_dir_for_cmp(&p.to_string_lossy())
+                            == crate::installer::windows_env::normalize_dir_for_cmp(&dir.join("xflot.exe").to_string_lossy())
+                    })
+                    .unwrap_or(false);
+                if running_here {
+                    let cli = dir.join("bin").join("xflot.exe");
+                    let _ = crate::installer::windows_env::launch_detached(&cli, &["rollback"], &dir, true);
+                    self.install_status_banner = Some("Launching external rollback worker — xflot will restart cleanly.".into());
+                    self.bus.push(AppEvent::Quit);
+                } else {
+                    match crate::installer::rollback_to_previous(&dir, true, false, &mut |_| {}) {
+                        Ok(b) => {
+                            self.install_state = crate::installer::detect_installation_state(None, None);
+                            self.install_status_banner = Some(format!("Rolled back cleanly to {}", b.display_version_build()));
+                        }
+                        Err(e) => {
+                            self.install_status_banner = Some(format!("Rollback: {}", e));
+                        }
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstUninstall => {
+                let dir = self.install_state.install_dir.clone();
+                let sc = self.install_state.scope;
+                let setup_cand = dir.join("xflot-uninstall.exe");
+                if setup_cand.is_file() {
+                    let _ = crate::installer::windows_env::launch_detached(&setup_cand, &["--uninstall"], &dir, false);
+                    self.install_status_banner = Some("Launched xflot Uninstaller (user data preserved by default).".into());
+                } else {
+                    match crate::installer::uninstall_installation(sc, &dir, false, true, false, &mut |_| {}) {
+                        Ok(_) => {
+                            self.install_state = crate::installer::detect_installation_state(None, None);
+                            self.install_status_banner = Some("Uninstalled binaries & CLI PATH; user data preserved in %APPDATA%\\xflot.".into());
+                        }
+                        Err(e) => self.install_status_banner = Some(format!("Uninstall failed: {}", e)),
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstAddPath => {
+                let cli_dir = self.install_state.cli_dir.clone();
+                match crate::installer::windows_env::add_cli_to_registry_path(self.install_scope, &cli_dir) {
+                    Ok(res) => {
+                        self.install_state = crate::installer::detect_installation_state(None, None);
+                        self.install_status_banner = Some(if res.changed {
+                            format!("Added {} to PATH (WM_SETTINGCHANGE sent — restart open terminals).", cli_dir.display())
+                        } else {
+                            "CLI directory is already on PATH.".into()
+                        });
+                    }
+                    Err(e) => self.install_status_banner = Some(format!("PATH error: {}", e)),
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstRemovePath => {
+                let cli_dir = self.install_state.cli_dir.clone();
+                let r1 = crate::installer::windows_env::remove_cli_from_registry_path(crate::installer::manifest::InstallScope::CurrentUser, &cli_dir);
+                let _ = crate::installer::windows_env::remove_cli_from_registry_path(crate::installer::manifest::InstallScope::AllUsers, &cli_dir);
+                self.install_state = crate::installer::detect_installation_state(None, None);
+                self.install_status_banner = match r1 {
+                    Ok(_) => Some("Removed xflot CLI entry from PATH (other entries preserved).".into()),
+                    Err(e) => Some(format!("Remove PATH error: {}", e)),
+                };
+                self.render();
+                return;
+            }
+            SettingAction::InstOpenDir => {
+                crate::installer::windows_env::open_in_shell(&self.install_state.install_dir);
+                return;
+            }
+            SettingAction::InstCopyPath => {
+                let p = self.install_state.install_dir.to_string_lossy().to_string();
+                let _ = crate::modules::hub::clipboard::write_text_to_clipboard(&p);
+                self.install_status_banner = Some(format!("Copied: {}", p));
+                self.render();
+                return;
+            }
+            SettingAction::InstRunDoctor => {
+                let rep = crate::installer::doctor::run_doctor();
+                let pass = rep.checks.iter().filter(|c| c.status == crate::installer::doctor::CheckSeverity::Pass).count();
+                let warn = rep.checks.iter().filter(|c| c.status == crate::installer::doctor::CheckSeverity::Warn).count();
+                let fail = rep.checks.iter().filter(|c| c.status == crate::installer::doctor::CheckSeverity::Fail).count();
+                self.install_state = crate::installer::detect_installation_state(None, None);
+                self.install_status_banner = Some(format!(
+                    "Doctor: {} pass, {} warn, {} fail — {}",
+                    pass, warn, fail,
+                    if rep.healthy { "Healthy" } else { "Run Repair or `xflot doctor` for details" }
+                ));
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleStartup => {
+                let target_exe = if self.install_state.installed {
+                    self.install_state.install_dir.join("xflot.exe")
+                } else {
+                    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("xflot.exe"))
+                };
+                let next = !self.install_state.startup_registered;
+                let _ = crate::installer::windows_env::set_startup_registration(self.install_scope, &target_exe, next);
+                self.cfg.launch_at_startup = next;
+                self.install_state = crate::installer::detect_installation_state(None, None);
+                self.install_status_banner = Some(format!("Windows startup set to {}", if next { "Enabled" } else { "Disabled" }));
+                self.render();
+                return;
+            }
+            SettingAction::InstSelectAiClient(idx) => {
+                self.selected_ai_client_idx = idx;
+                self.render();
+                return;
+            }
+            SettingAction::InstToggleAuthorizeConfigEdit => {
+                self.ai_config_authorized = !self.ai_config_authorized;
+                self.render();
+                return;
+            }
+            SettingAction::InstConfigureAiClient | SettingAction::InstRepairAiClient => {
+                if !self.ai_config_authorized {
+                    self.install_status_banner = Some("Authorization required: tick '[x] Authorize Edit' first to modify client config.".into());
+                    self.render();
+                    return;
+                }
+                if let Some(cl) = self.install_state.ai_clients.get(self.selected_ai_client_idx).cloned() {
+                    let cmd = crate::installer::ai_clients::preferred_mcp_command(
+                        self.install_state.path_configured,
+                        crate::installer::ai_clients::resolve_installed_cli_path().as_deref(),
+                    );
+                    match crate::installer::ai_clients::configure_client_integration(cl.kind, &cmd, true) {
+                        Ok(p) => {
+                            self.ai_config_authorized = false;
+                            self.install_state = crate::installer::detect_installation_state(None, None);
+                            self.install_status_banner = Some(format!("Configured {} safely (backup saved): {}", cl.kind.label(), p.display()));
+                        }
+                        Err(e) => self.install_status_banner = Some(format!("Config error: {}", e)),
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstCopyMcpConfig => {
+                if let Some(cl) = self.install_state.ai_clients.get(self.selected_ai_client_idx) {
+                    let cmd = crate::installer::ai_clients::preferred_mcp_command(
+                        self.install_state.path_configured,
+                        crate::installer::ai_clients::resolve_installed_cli_path().as_deref(),
+                    );
+                    let snip = crate::installer::ai_clients::generate_snippet_for_client(cl.kind, &cmd);
+                    let _ = crate::modules::hub::clipboard::write_text_to_clipboard(&snip);
+                    self.install_status_banner = Some(format!("Copied {} MCP config snippet to clipboard", cl.kind.label()));
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstTestAiClient => {
+                if let Some(cl) = self.install_state.ai_clients.get(self.selected_ai_client_idx) {
+                    let cli = crate::installer::ai_clients::resolve_installed_cli_path()
+                        .unwrap_or_else(|| {
+                            std::env::current_exe()
+                                .ok()
+                                .and_then(|e| e.parent().map(|d| d.join("xflot-cli.exe")))
+                                .unwrap_or_else(|| std::path::PathBuf::from("xflot-cli.exe"))
+                        });
+                    match crate::installer::ai_clients::test_mcp_roundtrip_cli(&cli, cl.kind.id()) {
+                        Ok(msg) => self.install_status_banner = Some(format!("{}: {}", cl.kind.label(), msg)),
+                        Err(e) => self.install_status_banner = Some(format!("MCP test failed: {}", e)),
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstDisconnectAiClient => {
+                if !self.ai_config_authorized {
+                    self.install_status_banner = Some("Authorization required: tick '[x] Authorize Edit' first to modify client config.".into());
+                    self.render();
+                    return;
+                }
+                if let Some(cl) = self.install_state.ai_clients.get(self.selected_ai_client_idx).cloned() {
+                    let p = crate::installer::ai_clients::client_config_path(cl.kind);
+                    match crate::installer::ai_clients::disconnect_client_at_path(cl.kind, &p, true) {
+                        Ok(removed) => {
+                            self.ai_config_authorized = false;
+                            self.install_state = crate::installer::detect_installation_state(None, None);
+                            self.install_status_banner = Some(if removed {
+                                format!("Disconnected xflot from {} (other servers preserved)", cl.kind.label())
+                            } else {
+                                format!("{} had no xflot entry to remove", cl.kind.label())
+                            });
+                        }
+                        Err(e) => self.install_status_banner = Some(format!("Disconnect error: {}", e)),
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::InstOpenAiConfigFile => {
+                if let Some(cl) = self.install_state.ai_clients.get(self.selected_ai_client_idx) {
+                    let p = crate::installer::ai_clients::client_config_path(cl.kind);
+                    crate::installer::windows_env::open_in_shell(&p);
+                }
+                return;
+            }
             SettingAction::ResetDefaults => {
                 self.cfg = Config::default();
                 set_launch_at_startup(self.cfg.launch_at_startup);
@@ -2691,6 +3202,97 @@ impl SettingsState {
         let _ = self.cfg.save();
         self.bus.push(AppEvent::ApplyConfig(Box::new(self.cfg.clone())));
         self.render();
+    }
+
+    fn trigger_settings_install_or_update(&mut self, is_repair: bool) {
+        use crate::installer::manifest::{CandidatePackage, InstallScope};
+        use crate::installer::ops::{install_or_update, repair_installation, InstallOptions, RecommendedAction};
+        use crate::installer::windows_env::{is_elevated, launch_detached, normalize_dir_for_cmp, request_elevated_relaunch};
+
+        let target_dir = self.install_scope.default_install_dir();
+        if self.install_scope == InstallScope::AllUsers && !is_elevated() {
+            if let Ok(cur_exe) = std::env::current_exe() {
+                if let Some(dir) = cur_exe.parent() {
+                    let setup = dir.join("xflot-setup-x64.exe");
+                    let target_exe = if setup.is_file() { setup } else { dir.join("bin").join("xflot.exe") };
+                    let arg = if is_repair { "--repair" } else { "--all-users" };
+                    if target_exe.is_file() && request_elevated_relaunch(&target_exe, &[arg]).is_ok() {
+                        self.install_status_banner = Some("Requested Administrator privileges for All Users scope.".into());
+                        return;
+                    }
+                }
+            }
+            self.install_status_banner = Some("All Users install requires Administrator privileges (try Current User — no UAC needed).".into());
+            return;
+        }
+
+        // Check if current process is running directly from the target install_dir (locked executable)
+        let running_from_target = std::env::current_exe()
+            .ok()
+            .map(|p| {
+                normalize_dir_for_cmp(&p.to_string_lossy())
+                    == normalize_dir_for_cmp(&target_dir.join("xflot.exe").to_string_lossy())
+            })
+            .unwrap_or(false);
+
+        if running_from_target {
+            // Spawn external updater worker so xflot.exe can close cleanly and be replaced safely
+            let setup_cand = target_dir.join("xflot-uninstall.exe");
+            if setup_cand.is_file() {
+                let worker_copy = std::env::temp_dir().join("xflot_updater_worker.exe");
+                if std::fs::copy(&setup_cand, &worker_copy).is_ok() {
+                    let _ = launch_detached(&worker_copy, &[], &std::env::temp_dir(), false);
+                    self.install_status_banner = Some("Launched external updater window cleanly.".into());
+                    self.bus.push(AppEvent::Quit);
+                    return;
+                }
+            }
+        }
+
+        let pkg = match CandidatePackage::discover_local(None) {
+            Ok(p) => p,
+            Err(e) => {
+                self.install_status_banner = Some(format!("Package error: {}", e));
+                return;
+            }
+        };
+
+        let opts = InstallOptions {
+            scope: self.install_scope,
+            custom_dir: Some(target_dir),
+            add_to_path: true,
+            start_with_windows: self.install_state.startup_registered || self.cfg.launch_at_startup,
+            start_menu_shortcut: true,
+            desktop_shortcut: self.install_desktop_shortcut,
+            register_uninstall: true,
+            launch_after: self.install_launch_after,
+            allow_downgrade: self.install_state.recommended_action == RecommendedAction::Downgrade,
+            skip_process_control: false,
+            skip_os_registration: false,
+            test_fail_after_stage_rel: None,
+        };
+
+        let res = if is_repair {
+            repair_installation(&pkg, &opts, &mut |_| {})
+        } else {
+            install_or_update(&pkg, &opts, &mut |_| {})
+        };
+        match res {
+            Ok(out) => {
+                self.install_state = crate::installer::detect_installation_state(None, None);
+                self.install_status_banner = Some(format!(
+                    "{} complete: {} at {} (schema v{}{})",
+                    out.action,
+                    out.build.display_version_build(),
+                    out.install_dir.display(),
+                    out.migrated_schema_version,
+                    if out.path_updated { ", PATH updated — restart terminals" } else { "" }
+                ));
+            }
+            Err(e) => {
+                self.install_status_banner = Some(format!("Operation error: {}", e));
+            }
+        }
     }
 }
 

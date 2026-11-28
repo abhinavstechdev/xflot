@@ -35,6 +35,10 @@ fn main() {
     let is_export_png = args.iter().any(|a| a == "--export-screenshots");
     let is_diag_media = args.iter().any(|a| a == "--diag-media");
     let is_diag_screenshots = args.iter().any(|a| a == "--diag-screenshots");
+    let open_settings_tab = args
+        .iter()
+        .position(|a| a == "--open-settings")
+        .map(|i| args.get(i + 1).cloned());
     let demo_state = args
         .windows(2)
         .find(|w| w[0] == "--demo-state")
@@ -93,6 +97,9 @@ fn main() {
                 app.apply_demo_state(&state);
                 app.run();
             } else {
+                if let Some(tab_opt) = open_settings_tab {
+                    app.open_settings_tab(tab_opt.as_deref());
+                }
                 app.run();
             }
         }

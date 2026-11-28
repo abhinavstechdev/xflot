@@ -25,12 +25,25 @@ cargo build --release
 ```
 The executables are output to:
 - `target\release\xflot.exe` (native Dynamic Island + Taskbar + Liquid Glass + Named Pipe AI Bridge server)
-- `target\release\xflot-cli.exe` (console CLI + stdio / authenticated local HTTP MCP server)
+- `target\release\xflot-cli.exe` (console CLI + stdio / authenticated local HTTP MCP server; installed globally as `bin\xflot.exe`)
+- `target\release\xflot-setup-x64.exe` (standalone Windows installer, updater, and uninstaller with embedded production payload)
+
+## Packaging Release Artifacts & Global Installer
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
+```
+Produces in `dist\`:
+- `dist\xflot-setup-x64.exe` (standalone installer supporting Current User `%LOCALAPPDATA%\Programs\xflot` and All Users `%ProgramFiles%\xflot` scopes, `--quiet`, `--uninstall`, `--allow-downgrade`)
+- `dist\xflot-windows-x64-portable.zip`
+- `dist\xflot-cli.exe`
+
+User data (`notes.toml`, `tasks.toml`, `config.toml`, custom widgets, presets, permissions) is stored separately in `%APPDATA%\xflot\` and preserved across updates and uninstalls unless `--remove-data` is specified.
 
 ## Running
 
-- Normal run: `.\target\release\xflot.exe`
+- Global CLI (after install): `xflot`, `xflot doctor`, `xflot status`, `xflot start`, `xflot settings`
+- Normal dev run: `.\target\release\xflot.exe`
 - Portable mode: place an empty or customized `xflot.toml` next to `xflot.exe`; `xflot` will read/write configuration locally instead of `%APPDATA%\xflot\config.toml`.
 - Benchmark suite: `.\target\release\xflot.exe --benchmark`
 - Demo state preview: `.\target\release\xflot.exe --demo-state <dormant|compact|split|notification|expanded|settings>`
-- AI Bridge / MCP CLI: `.\target\release\xflot-cli.exe status` or `.\target\release\xflot-cli.exe mcp` (see [AI_BRIDGE.md](AI_BRIDGE.md))
+- AI Bridge / MCP CLI: `xflot mcp serve` or `.\target\release\xflot-cli.exe status` (see [AI_BRIDGE.md](AI_BRIDGE.md))

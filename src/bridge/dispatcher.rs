@@ -69,6 +69,8 @@ pub trait BridgeHostContext {
     fn taskbar_state(&mut self) -> &mut TaskbarState;
     fn sync_taskbar(&mut self);
     fn translate_text(&mut self, text: &str, lang_code: Option<&str>) -> Result<Value, String>;
+    fn open_settings_window(&mut self, category: Option<&str>);
+    fn request_graceful_shutdown(&mut self);
 }
 
 struct ToolSpec {
@@ -830,6 +832,18 @@ const TOOL_SPECS: &[ToolSpec] = &[
             "properties": { "percent": {"type": "integer", "minimum": 0, "maximum": 100} }
         }),
     },
+    ToolSpec {
+        name: "system.open_settings",
+        category: "system",
+        description: "Open and focus the xflot Settings window, optionally switching to a specific tab.",
+        perm: BridgePermission::ReadState,
+        sensitive: false,
+        destructive: false,
+        schema: || json!({
+            "type": "object",
+            "properties": { "category": {"type": "string"} }
+        }),
+    },
     // --- Appearance ---
     ToolSpec {
         name: "appearance.get",
@@ -1577,6 +1591,33 @@ pub fn dispatch_request(host: &mut dyn BridgeHostContext, req: &BridgeRequest) -
 
     if req.method == "tools.list" {
         return BridgeResponse::ok(req.id.clone(), json!({ "tools": all_tool_descriptors() }));
+    }
+
+    if req.method == "system.shutdown" {
+        let local_mgmt = cid == "xflot-cli" || cid == "xflot-installer";
+        let allowed = local_mgmt
+            || host
+                .bridge_mut()
+                .permissions
+                .authorize(
+                    &cid,
+                    req.client.client_name.as_deref(),
+                    BridgePermission::ModifySystemSettings,
+                    false,
+                )
+                .is_ok();
+        if !allowed {
+            return BridgeResponse::err(
+                req.id.clone(),
+                BridgeError::permission_denied("ModifySystemSettings permission required for shutdown"),
+            );
+        }
+        let _ = host.cfg().save();
+        host.bridge().permissions.save();
+        host.bridge().widgets.save();
+        host.bridge().save_custom_presets();
+        host.request_graceful_shutdown();
+        return BridgeResponse::ok(req.id.clone(), json!({ "shutting_down": true }));
     }
 
     if !host.cfg().ai_bridge.enabled && req.method != "bridge.status" {
@@ -3252,6 +3293,11 @@ fn execute_tool(
                 .unwrap_or_default();
             Ok(json!({ "count": hits.len(), "hits": hits }))
         }
+        "system.open_settings" => {
+            let cat = p.get("category").and_then(|v| v.as_str());
+            host.open_settings_window(cat);
+            Ok(json!({ "opened": true, "category": cat }))
+        }
         _ => Err(BridgeError::not_found(format!("Unimplemented tool '{}'", method))),
     }
 }
@@ -3735,6 +3781,8 @@ impl BridgeHostContext for HeadlessBridgeHost {
             "status": tr.status_msg
         }))
     }
+    fn open_settings_window(&mut self, _category: Option<&str>) {}
+    fn request_graceful_shutdown(&mut self) {}
 }
 
 #[cfg(test)]

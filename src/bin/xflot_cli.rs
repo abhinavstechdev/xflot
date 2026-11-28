@@ -1,16 +1,30 @@
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use xflot::bridge::dispatcher::all_tool_descriptors;
 use xflot::bridge::generate_client_config_snippet;
 use xflot::bridge::ipc::{bridge_token_path, NamedPipeClient, DEFAULT_PIPE_NAME};
 use xflot::bridge::mcp::{run_local_http_server, run_stdio_server};
 use xflot::bridge::permissions::{BridgePermission, PermissionManager};
 use xflot::bridge::protocol::{BridgeRequest, ClientIdentity};
+use xflot::core::version::BuildMetadata;
+use xflot::installer::ai_clients::{
+    configure_client_integration, detect_all_ai_clients, disconnect_client_at_path,
+    generate_snippet_for_client, preferred_mcp_command, resolve_installed_cli_path,
+    test_mcp_roundtrip_cli, AiClientKind, client_config_path,
+};
+use xflot::installer::doctor::{locate_install_and_manifest, run_doctor, CheckSeverity};
+use xflot::installer::manifest::{CandidatePackage, InstallScope};
+use xflot::installer::ops::{
+    detect_installation_state, install_or_update, repair_installation, rollback_to_previous,
+    uninstall_installation, InstallOptions,
+};
+use xflot::installer::windows_env::{
+    find_running_xflot_processes, is_elevated, launch_detached, normalize_dir_for_cmp,
+    request_elevated_relaunch,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        print_usage();
-        return;
-    }
 
     let mut json_mode = false;
     let mut client_id = "xflot-cli".to_string();
@@ -48,39 +62,103 @@ fn main() {
     }
 
     if positional.is_empty() {
-        print_usage();
+        handle_bare_invocation(json_mode, &pipe_name, &client_id);
         return;
     }
 
     let cmd = positional[0].as_str();
     let rest = &positional[1..];
 
-    // Local MCP server mode (stdio primary, optional loopback authenticated HTTP)
-    if cmd == "mcp" {
-        let http_bind = flag_val(rest, "--http");
-        let cid_opt = Some(client_id);
-        let res = if let Some(addr) = http_bind {
-            run_local_http_server(&addr, pipe_name, cid_opt)
-        } else {
-            run_stdio_server(pipe_name, cid_opt)
-        };
-        if let Err(e) = res {
-            eprintln!("[xflot-mcp] {}", e);
-            std::process::exit(1);
-        }
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_usage();
+        return;
+    }
+    if rest.iter().any(|a| a == "-h" || a == "--help") && cmd != "call" {
+        print_command_help(cmd);
         return;
     }
 
-    // Offline-capable bridge management helpers (config snippets, permission grant/revoke, token path)
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        handle_version(json_mode);
+        return;
+    }
+
+    // --- Process Lifecycle Commands ---
+    match cmd {
+        "start" => {
+            handle_start(json_mode, &pipe_name, flag_val(rest, "--tab"));
+            return;
+        }
+        "stop" => {
+            handle_stop(json_mode, &pipe_name);
+            return;
+        }
+        "restart" => {
+            handle_stop(json_mode, &pipe_name);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            handle_start(json_mode, &pipe_name, None);
+            return;
+        }
+        "settings" => {
+            let tab = flag_val(rest, "--tab");
+            handle_settings(json_mode, &pipe_name, &client_id, tab);
+            return;
+        }
+        "doctor" => {
+            handle_doctor(json_mode);
+            return;
+        }
+        "install" => {
+            handle_install_cmd(rest, json_mode, false);
+            return;
+        }
+        "update" => {
+            handle_install_cmd(rest, json_mode, true);
+            return;
+        }
+        "repair" => {
+            handle_repair_cmd(rest, json_mode);
+            return;
+        }
+        "rollback" => {
+            handle_rollback_cmd(json_mode);
+            return;
+        }
+        "uninstall" => {
+            handle_uninstall_cmd(rest, json_mode);
+            return;
+        }
+        "tools" => {
+            // `xflot tools` or `xflot tools list` works even offline cleanly!
+            let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
+            if sub == "list" {
+                let tools = all_tool_descriptors();
+                if json_mode {
+                    print_val(true, &json!({ "count": tools.len(), "tools": tools }));
+                } else {
+                    println!("xflot AI Bridge Tools ({}):", tools.len());
+                    for t in &tools {
+                        println!("  {:<28} [{} · perm: {}] {}", t.name, t.category, t.required_permission, t.description);
+                    }
+                }
+                return;
+            }
+            exit_err(json_mode, 2, "INVALID_INPUT", &format!("Unknown tools subcommand '{}'", sub));
+        }
+        "mcp" => {
+            handle_mcp_cmd(rest, json_mode, &pipe_name, &client_id);
+            return;
+        }
+        _ => {}
+    }
+
+    // Offline-capable bridge management helpers
     if cmd == "bridge" && !rest.is_empty() {
         match rest[0].as_str() {
             "config" => {
                 let target = rest.get(1).map(|s| s.as_str()).unwrap_or("generic");
-                let exe = std::env::current_exe()
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string());
-                let snippet = generate_client_config_snippet(target, exe.as_deref());
-                println!("{}", snippet);
+                let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string());
+                println!("{}", generate_client_config_snippet(target, exe.as_deref()));
                 return;
             }
             "grant" => {
@@ -98,8 +176,7 @@ fn main() {
                     };
                     pm.grant_permission(&target_client, perm);
                 }
-                let out = json!({ "granted": true, "client": target_client });
-                print_val(json_mode, &out);
+                print_val(json_mode, &json!({ "granted": true, "client": target_client }));
                 return;
             }
             "revoke" => {
@@ -167,10 +244,604 @@ fn main() {
     }
 }
 
+fn handle_bare_invocation(json_mode: bool, pipe_name: &str, client_id: &str) {
+    let cur = BuildMetadata::current();
+    let st = detect_installation_state(Some(&cur), None);
+    let pipe_ok = NamedPipeClient::is_listening(pipe_name);
+    if json_mode {
+        let live = if pipe_ok {
+            NamedPipeClient::send(
+                pipe_name,
+                &BridgeRequest {
+                    id: "cli-bare".into(),
+                    client: ClientIdentity {
+                        client_id: client_id.to_string(),
+                        client_name: Some("xflot CLI".into()),
+                        client_version: Some(cur.semver.clone()),
+                        transport: Some("cli-pipe".into()),
+                    },
+                    method: "state.get".into(),
+                    params: json!({}),
+                },
+                1500,
+            )
+            .ok()
+            .and_then(|r| r.result)
+        } else {
+            None
+        };
+        print_val(
+            true,
+            &json!({
+                "version": cur.semver,
+                "build": cur.build_number,
+                "installed": st.installed,
+                "install_dir": st.install_dir,
+                "running": pipe_ok,
+                "state": live,
+            }),
+        );
+        return;
+    }
+
+    println!("xflot v{} (Build {}, {} · {})", cur.semver, cur.build_number, cur.release_channel, cur.git_commit);
+    if st.installed {
+        println!("Installed: {} ({})", st.install_dir.display(), st.scope.label());
+    } else {
+        println!("Status   : Not installed globally (run `xflot install` to set up global CLI & PATH)");
+    }
+    println!(
+        "Runtime  : {}",
+        if pipe_ok { "Running (AI Bridge listening)" } else { "Not running (run `xflot start`)" }
+    );
+    println!();
+    print_usage();
+}
+
+fn handle_version(json_mode: bool) {
+    let cur = BuildMetadata::current();
+    let st = detect_installation_state(Some(&cur), None);
+    if json_mode {
+        print_val(
+            true,
+            &json!({
+                "cli_version": cur.semver,
+                "cli_build": cur.build_number,
+                "build_timestamp": cur.build_timestamp,
+                "git_commit": cur.git_commit,
+                "release_channel": cur.release_channel,
+                "installed": st.installed,
+                "install_dir": st.install_dir,
+                "installed_version": st.installed_build.as_ref().map(|b| b.semver.clone()),
+                "installed_build": st.installed_build.as_ref().map(|b| b.build_number),
+            }),
+        );
+    } else {
+        println!(
+            "xflot v{} (Build {}, {}, commit {}, built {})",
+            cur.semver, cur.build_number, cur.release_channel, cur.git_commit, cur.build_timestamp
+        );
+        if let Some(inst) = st.installed_build {
+            println!("Installed: v{} (Build {}) at {}", inst.semver, inst.build_number, st.install_dir.display());
+        }
+    }
+}
+
+fn resolve_gui_executable() -> Option<PathBuf> {
+    let cur_exe = std::env::current_exe().ok();
+    let cur_norm = cur_exe
+        .as_ref()
+        .map(|p| normalize_dir_for_cmp(&p.to_string_lossy()));
+
+    let mut cands = Vec::new();
+    if let (_, Some(dir), _) = locate_install_and_manifest() {
+        cands.push(dir.join("xflot.exe"));
+    }
+    if let Some(ref exe) = cur_exe {
+        if let Some(dir) = exe.parent() {
+            if let Some(parent) = dir.parent() {
+                cands.push(parent.join("xflot.exe"));
+            }
+            cands.push(dir.join("xflot.exe"));
+        }
+    }
+    for c in cands {
+        if !c.is_file() {
+            continue;
+        }
+        let norm = normalize_dir_for_cmp(&c.to_string_lossy());
+        if cur_norm.as_ref() != Some(&norm) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn handle_start(json_mode: bool, pipe_name: &str, settings_tab: Option<String>) {
+    let running = find_running_xflot_processes();
+    if !running.is_empty() && NamedPipeClient::is_listening(pipe_name) {
+        print_val(
+            json_mode,
+            &json!({ "started": false, "already_running": true, "pid": running[0].0 }),
+        );
+        return;
+    }
+    let Some(gui_exe) = resolve_gui_executable() else {
+        exit_err(
+            json_mode,
+            4,
+            "NOT_FOUND",
+            "Could not locate main xflot.exe binary; run `xflot install` first.",
+        );
+    };
+    let work_dir = gui_exe.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut launch_args: Vec<String> = Vec::new();
+    if let Some(ref tab) = settings_tab {
+        launch_args.push("--open-settings".into());
+        launch_args.push(tab.clone());
+    }
+    let arg_refs: Vec<&str> = launch_args.iter().map(|s| s.as_str()).collect();
+    match launch_detached(&gui_exe, &arg_refs, work_dir, false) {
+        Ok(pid) => {
+            print_val(
+                json_mode,
+                &json!({ "started": true, "pid": pid, "exe": gui_exe }),
+            );
+        }
+        Err(e) => exit_err(json_mode, 1, "LAUNCH_FAILED", &e),
+    }
+}
+
+fn handle_stop(json_mode: bool, pipe_name: &str) {
+    let running = find_running_xflot_processes();
+    if running.is_empty() {
+        print_val(json_mode, &json!({ "stopped": false, "was_running": false }));
+        return;
+    }
+    if NamedPipeClient::is_listening(pipe_name) {
+        let _ = NamedPipeClient::send(
+            pipe_name,
+            &BridgeRequest {
+                id: "cli-stop".into(),
+                client: ClientIdentity {
+                    client_id: "xflot-cli".into(),
+                    client_name: Some("xflot CLI".into()),
+                    client_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    transport: Some("cli-pipe".into()),
+                },
+                method: "system.shutdown".into(),
+                params: json!({}),
+            },
+            3000,
+        );
+    }
+    for _ in 0..30 {
+        if find_running_xflot_processes().is_empty() {
+            print_val(json_mode, &json!({ "stopped": true, "was_running": true }));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    exit_err(json_mode, 1, "TIMEOUT", "Timed out waiting for xflot.exe to shut down cleanly");
+}
+
+fn handle_settings(json_mode: bool, pipe_name: &str, client_id: &str, tab: Option<String>) {
+    if NamedPipeClient::is_listening(pipe_name) {
+        let req = BridgeRequest {
+            id: "cli-settings".into(),
+            client: ClientIdentity {
+                client_id: client_id.to_string(),
+                client_name: Some(client_id.to_string()),
+                client_version: Some(env!("CARGO_PKG_VERSION").into()),
+                transport: Some("cli-pipe".into()),
+            },
+            method: "system.open_settings".into(),
+            params: json!({ "category": tab }),
+        };
+        if let Ok(resp) = NamedPipeClient::send(pipe_name, &req, 3000) {
+            if resp.ok {
+                print_val(json_mode, &resp.result.unwrap_or_else(|| json!({"opened": true})));
+                return;
+            }
+        }
+    }
+    handle_start(json_mode, pipe_name, Some(tab.unwrap_or_else(|| "appearance".into())));
+}
+
+fn handle_doctor(json_mode: bool) {
+    let rep = run_doctor();
+    if json_mode {
+        print_val(true, &serde_json::to_value(&rep).unwrap_or_else(|_| json!({})));
+    } else {
+        println!(
+            "xflot Doctor — CLI v{} (Build {}) · Overall: {}",
+            rep.running_version,
+            rep.running_build,
+            if rep.healthy { "HEALTHY" } else { "ISSUES DETECTED" }
+        );
+        if let (Some(iv), Some(ib), Some(dir)) = (&rep.installed_version, rep.installed_build, &rep.install_dir) {
+            println!("Installed: v{} (Build {}) at {}", iv, ib, dir);
+        }
+        println!();
+        for c in &rep.checks {
+            let tag = match c.status {
+                CheckSeverity::Pass => "[PASS]",
+                CheckSeverity::Warn => "[WARN]",
+                CheckSeverity::Fail => "[FAIL]",
+            };
+            println!("{} {:<36} {}", tag, c.name, c.summary);
+            if let Some(ref sug) = c.suggestion {
+                println!("       -> Fix: {}", sug);
+            }
+        }
+    }
+    if !rep.healthy {
+        std::process::exit(1);
+    }
+}
+
+fn handle_install_cmd(rest: &[String], json_mode: bool, is_update: bool) {
+    let all_users = has_flag(rest, "--all-users");
+    let scope = if all_users {
+        InstallScope::AllUsers
+    } else if !is_update {
+        InstallScope::CurrentUser
+    } else {
+        locate_install_and_manifest()
+            .0
+            .unwrap_or(InstallScope::CurrentUser)
+    };
+
+    if scope == InstallScope::AllUsers && !is_elevated() {
+        if let Ok(exe) = std::env::current_exe() {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let refs: Vec<&str> = raw_args.iter().map(|s| s.as_str()).collect();
+            match request_elevated_relaunch(&exe, &refs) {
+                Ok(_) => {
+                    print_val(json_mode, &json!({ "elevated_relaunch": true }));
+                    return;
+                }
+                Err(e) => exit_err(json_mode, 3, "ELEVATION_FAILED", &e),
+            }
+        }
+    }
+
+    let from_opt = flag_val(rest, "--from").map(|s| {
+        if s.eq_ignore_ascii_case("local-package") {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            PathBuf::from(s)
+        }
+    });
+
+    let pkg = match CandidatePackage::discover_local(from_opt.as_deref()) {
+        Ok(p) => p,
+        Err(e) => exit_err(json_mode, 4, "PACKAGE_NOT_FOUND", &e),
+    };
+
+    let existing_m = locate_install_and_manifest().2;
+    let opts = InstallOptions {
+        scope,
+        custom_dir: flag_val(rest, "--dir").map(PathBuf::from),
+        add_to_path: !has_flag(rest, "--no-path"),
+        start_with_windows: if has_flag(rest, "--startup") {
+            true
+        } else {
+            existing_m.as_ref().map(|m| m.start_with_windows).unwrap_or(false)
+        },
+        start_menu_shortcut: !has_flag(rest, "--no-start-menu"),
+        desktop_shortcut: has_flag(rest, "--desktop")
+            || existing_m.as_ref().map(|m| m.desktop_shortcut).unwrap_or(false),
+        register_uninstall: !has_flag(rest, "--no-uninstall-entry"),
+        launch_after: has_flag(rest, "--launch"),
+        allow_downgrade: has_flag(rest, "--allow-downgrade"),
+        ..Default::default()
+    };
+
+    let res = install_or_update(&pkg, &opts, &mut |ev| {
+        if !json_mode {
+            eprintln!("[{:>3}%] {}: {}", (ev.fraction * 100.0).round() as u32, ev.stage, ev.detail);
+        }
+    });
+    match res {
+        Ok(out) => {
+            if json_mode {
+                print_val(
+                    true,
+                    &json!({
+                        "ok": true,
+                        "action": out.action,
+                        "scope": out.scope.label(),
+                        "install_dir": out.install_dir,
+                        "cli_dir": out.cli_dir,
+                        "version": out.build.semver,
+                        "build": out.build.build_number,
+                        "previous_build": out.previous_build.map(|b| b.build_number),
+                        "files_installed": out.files_installed,
+                        "path_updated": out.path_updated,
+                        "relaunched_pid": out.relaunched_pid,
+                    }),
+                );
+            } else {
+                println!(
+                    "xflot {} succeeded: {} at {}",
+                    out.action,
+                    out.build.display_version_build(),
+                    out.install_dir.display()
+                );
+                if out.path_updated {
+                    println!("Added {} to Windows PATH. Open a new terminal window to use `xflot` globally.", out.cli_dir.display());
+                }
+            }
+        }
+        Err(e) => exit_err(json_mode, 1, "INSTALL_FAILED", &e),
+    }
+}
+
+fn handle_repair_cmd(rest: &[String], json_mode: bool) {
+    let from_opt = flag_val(rest, "--from").map(PathBuf::from);
+    let (sc_opt, dir_opt, m_opt) = locate_install_and_manifest();
+
+    // When repairing an installed instance without --from, delegate to the embedded
+    // installer payload stored inside xflot-uninstall.exe so corrupted files on disk
+    // are restored from pristine signed/checksummed embedded artifacts.
+    if from_opt.is_none() {
+        if let Some(ref inst_dir) = dir_opt {
+            let embedded_setup = inst_dir.join("xflot-uninstall.exe");
+            if embedded_setup.is_file() {
+                let worker = std::env::temp_dir().join(format!(
+                    "xflot_repair_worker_{}.exe",
+                    std::process::id()
+                ));
+                if std::fs::copy(&embedded_setup, &worker).is_ok() {
+                    let mut args = vec!["--repair", "--quiet"];
+                    if has_flag(rest, "--launch") {
+                        args.push("--launch");
+                    }
+                    let status = std::process::Command::new(&worker).args(&args).status();
+                    let _ = std::fs::remove_file(&worker);
+                    match status {
+                        Ok(st) if st.success() => {
+                            let refreshed = detect_installation_state(None, None);
+                            let ver = refreshed
+                                .installed_build
+                                .as_ref()
+                                .map(|b| b.semver.clone())
+                                .unwrap_or_else(|| BuildMetadata::current().semver);
+                            let bnum = refreshed
+                                .installed_build
+                                .as_ref()
+                                .map(|b| b.build_number)
+                                .unwrap_or_else(|| BuildMetadata::current().build_number);
+                            print_val(
+                                json_mode,
+                                &json!({ "repaired": true, "install_dir": refreshed.install_dir, "version": ver, "build": bnum }),
+                            );
+                            return;
+                        }
+                        Ok(st) => exit_err(
+                            json_mode,
+                            1,
+                            "REPAIR_FAILED",
+                            &format!("Embedded repair worker exited with status {}", st),
+                        ),
+                        Err(e) => exit_err(
+                            json_mode,
+                            1,
+                            "REPAIR_FAILED",
+                            &format!("Failed launching embedded repair worker: {}", e),
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    let pkg = match CandidatePackage::discover_local(from_opt.as_deref()) {
+        Ok(p) => p,
+        Err(e) => exit_err(json_mode, 4, "PACKAGE_NOT_FOUND", &e),
+    };
+    let scope = if has_flag(rest, "--all-users") {
+        InstallScope::AllUsers
+    } else {
+        sc_opt.unwrap_or(InstallScope::CurrentUser)
+    };
+    let opts = InstallOptions {
+        scope,
+        custom_dir: dir_opt,
+        start_with_windows: m_opt.as_ref().map(|m| m.start_with_windows).unwrap_or(false),
+        desktop_shortcut: m_opt.as_ref().map(|m| m.desktop_shortcut).unwrap_or(false),
+        ..Default::default()
+    };
+    match repair_installation(&pkg, &opts, &mut |_| {}) {
+        Ok(out) => print_val(
+            json_mode,
+            &json!({ "repaired": true, "install_dir": out.install_dir, "version": out.build.semver, "build": out.build.build_number }),
+        ),
+        Err(e) => exit_err(json_mode, 1, "REPAIR_FAILED", &e),
+    }
+}
+
+fn handle_rollback_cmd(json_mode: bool) {
+    let (_, dir_opt, _) = locate_install_and_manifest();
+    let Some(dir) = dir_opt else {
+        exit_err(json_mode, 4, "NOT_FOUND", "No xflot installation found to roll back");
+    };
+    match rollback_to_previous(&dir, false, false, &mut |_| {}) {
+        Ok(b) => print_val(
+            json_mode,
+            &json!({ "rolled_back": true, "version": b.semver, "build": b.build_number }),
+        ),
+        Err(e) => exit_err(json_mode, 1, "ROLLBACK_FAILED", &e),
+    }
+}
+
+fn handle_uninstall_cmd(rest: &[String], json_mode: bool) {
+    let (sc_opt, dir_opt, _) = locate_install_and_manifest();
+    let Some(dir) = dir_opt else {
+        exit_err(json_mode, 4, "NOT_FOUND", "No xflot installation detected");
+    };
+    let scope = sc_opt.unwrap_or(InstallScope::CurrentUser);
+    if scope == InstallScope::AllUsers && !is_elevated() {
+        if let Ok(exe) = std::env::current_exe() {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let refs: Vec<&str> = raw_args.iter().map(|s| s.as_str()).collect();
+            match request_elevated_relaunch(&exe, &refs) {
+                Ok(_) => {
+                    print_val(json_mode, &json!({ "elevated_relaunch": true }));
+                    return;
+                }
+                Err(e) => exit_err(json_mode, 3, "ELEVATION_FAILED", &e),
+            }
+        }
+    }
+    let remove_data = has_flag(rest, "--remove-data");
+    match uninstall_installation(scope, &dir, remove_data, false, false, &mut |_| {}) {
+        Ok(_) => print_val(
+            json_mode,
+            &json!({ "uninstalled": true, "install_dir": dir, "user_data_preserved": !remove_data }),
+        ),
+        Err(e) => exit_err(json_mode, 1, "UNINSTALL_FAILED", &e),
+    }
+}
+
+fn parse_ai_client_kind(s: &str) -> Option<AiClientKind> {
+    match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "antigravity" | "google-antigravity" => Some(AiClientKind::Antigravity),
+        "codex" | "openai-codex" => Some(AiClientKind::Codex),
+        "opencode" => Some(AiClientKind::OpenCode),
+        "claude" | "claude-code" => Some(AiClientKind::ClaudeCode),
+        "vscode" | "vs-code" => Some(AiClientKind::VsCode),
+        _ => None,
+    }
+}
+
+fn handle_mcp_cmd(rest: &[String], json_mode: bool, pipe_name: &str, client_id: &str) {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("serve");
+    let sub_args = if rest.is_empty() || rest[0].starts_with("--") {
+        rest
+    } else {
+        &rest[1..]
+    };
+
+    if sub == "serve" || sub.starts_with("--") {
+        let http_bind = flag_val(sub_args, "--http");
+        let cid_opt = Some(client_id.to_string());
+        let res = if let Some(addr) = http_bind {
+            run_local_http_server(&addr, pipe_name.to_string(), cid_opt)
+        } else {
+            run_stdio_server(pipe_name.to_string(), cid_opt)
+        };
+        if let Err(e) = res {
+            eprintln!("[xflot-mcp] {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if sub == "clients" {
+        let clients = detect_all_ai_clients();
+        let vals: Vec<Value> = clients
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.kind.id(),
+                    "name": c.kind.label(),
+                    "installed": c.client_installed,
+                    "configured": c.xflot_configured,
+                    "config_path": c.config_path,
+                    "status": c.status_summary,
+                })
+            })
+            .collect();
+        print_val(json_mode, &json!({ "clients": vals }));
+        return;
+    }
+
+    if sub == "config" {
+        let st = detect_installation_state(None, None);
+        let cmd_str = preferred_mcp_command(st.path_configured, resolve_installed_cli_path().as_deref());
+        let target = sub_args
+            .first()
+            .filter(|s| !s.starts_with("--"))
+            .map(|s| s.as_str())
+            .unwrap_or("antigravity");
+        let Some(kind) = parse_ai_client_kind(target) else {
+            exit_err(
+                json_mode,
+                2,
+                "INVALID_INPUT",
+                "Specify one of: antigravity, codex, opencode, claude-code, vscode",
+            );
+        };
+
+        if has_flag(sub_args, "--configure") {
+            let authorized = has_flag(sub_args, "--yes") || confirm_prompt(&format!(
+                "Modify {} MCP config at '{}'?",
+                kind.label(),
+                client_config_path(kind).display()
+            ));
+            match configure_client_integration(kind, &cmd_str, authorized) {
+                Ok(p) => print_val(json_mode, &json!({ "configured": true, "client": kind.id(), "config_path": p })),
+                Err(e) => exit_err(json_mode, 3, "AUTH_OR_WRITE_FAILED", &e),
+            }
+            return;
+        }
+        if has_flag(sub_args, "--disconnect") {
+            let p = client_config_path(kind);
+            match disconnect_client_at_path(kind, &p, true) {
+                Ok(rem) => print_val(json_mode, &json!({ "disconnected": rem, "client": kind.id(), "config_path": p })),
+                Err(e) => exit_err(json_mode, 1, "DISCONNECT_FAILED", &e),
+            }
+            return;
+        }
+        if has_flag(sub_args, "--test") {
+            let cli_exe = resolve_installed_cli_path()
+                .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xflot.exe")));
+            match test_mcp_roundtrip_cli(&cli_exe, kind.id()) {
+                Ok(msg) => print_val(json_mode, &json!({ "ok": true, "client": kind.id(), "detail": msg })),
+                Err(e) => exit_err(json_mode, 1, "MCP_TEST_FAILED", &e),
+            }
+            return;
+        }
+
+        let snippet = generate_snippet_for_client(kind, &cmd_str);
+        if json_mode {
+            print_val(
+                true,
+                &json!({
+                    "client": kind.id(),
+                    "config_path": client_config_path(kind),
+                    "command": cmd_str,
+                    "snippet": snippet,
+                }),
+            );
+        } else {
+            println!("# {} ({})", kind.label(), client_config_path(kind).display());
+            println!("{}", snippet);
+        }
+        return;
+    }
+
+    exit_err(json_mode, 2, "INVALID_INPUT", &format!("Unknown mcp subcommand '{}'", sub));
+}
+
+fn confirm_prompt(question: &str) -> bool {
+    eprint!("{} [y/N]: ", question);
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_ok() {
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        false
+    }
+}
+
 fn parse_cli_command(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
     match cmd {
         "status" => Ok(("state.get".into(), json!({}))),
-        "tools" => Ok(("tools.list".into(), json!({}))),
         "call" => {
             let tool = rest.first().ok_or("Missing tool name after 'call'")?.clone();
             let args_str = flag_val(rest, "--args").unwrap_or_else(|| "{}".to_string());
@@ -184,15 +855,9 @@ fn parse_cli_command(cmd: &str, rest: &[String]) -> Result<(String, Value), Stri
                 .ok_or("notify requires --title <text>")?;
             let mut obj = serde_json::Map::new();
             obj.insert("title".into(), json!(title));
-            if let Some(sub) = flag_val(rest, "--subtitle") {
-                obj.insert("subtitle".into(), json!(sub));
-            }
-            if let Some(pri) = flag_val(rest, "--priority") {
-                obj.insert("priority".into(), json!(pri));
-            }
-            if let Some(key) = flag_val(rest, "--coalesce-key") {
-                obj.insert("coalesce_key".into(), json!(key));
-            }
+            if let Some(sub) = flag_val(rest, "--subtitle") { obj.insert("subtitle".into(), json!(sub)); }
+            if let Some(pri) = flag_val(rest, "--priority") { obj.insert("priority".into(), json!(pri)); }
+            if let Some(key) = flag_val(rest, "--coalesce-key") { obj.insert("coalesce_key".into(), json!(key)); }
             if let Some(ms) = flag_val(rest, "--duration-ms").and_then(|s| s.parse::<u64>().ok()) {
                 obj.insert("duration_ms".into(), json!(ms));
             }
@@ -417,6 +1082,17 @@ fn parse_cli_command(cmd: &str, rest: &[String]) -> Result<(String, Value), Stri
                 _ => Err(format!("Unknown widgets subcommand '{}'", sub)),
             }
         }
+        "hub" => {
+            let sub = rest.first().map(|s| s.as_str()).unwrap_or("state");
+            let r = rest.get(1..).unwrap_or(&[]);
+            match sub {
+                "state" => Ok(("hub.get_state".into(), json!({}))),
+                "open" => Ok(("hub.open_tool".into(), json!({"tool": flag_val(r, "--tool").ok_or("requires --tool")?}))),
+                "close" => Ok(("hub.close_tool".into(), json!({}))),
+                "search" => Ok(("hub.search".into(), json!({"query": flag_val(r, "--query").unwrap_or_default()}))),
+                _ => Err(format!("Unknown hub subcommand '{}'", sub)),
+            }
+        }
         "bridge" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("status");
             match sub {
@@ -426,7 +1102,7 @@ fn parse_cli_command(cmd: &str, rest: &[String]) -> Result<(String, Value), Stri
                 _ => Err(format!("Unknown bridge subcommand '{}'", sub)),
             }
         }
-        other => Err(format!("Unknown command '{}'. Run `xflot-cli --help`.", other)),
+        other => Err(format!("Unknown command '{}'. Run `xflot --help`.", other)),
     }
 }
 
@@ -454,12 +1130,8 @@ fn req_u64_flag(args: &[String], flag: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("Missing or invalid integer for {}", flag))
 }
 
-fn print_val(json_mode: bool, val: &Value) {
-    if json_mode {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
-    } else {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
-    }
+fn print_val(_json_mode: bool, val: &Value) {
+    println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
 }
 
 fn exit_err(json_mode: bool, code: i32, err_code: &str, msg: &str) -> ! {
@@ -474,26 +1146,47 @@ fn exit_err(json_mode: bool, code: i32, err_code: &str, msg: &str) -> ! {
     std::process::exit(code);
 }
 
+fn print_command_help(cmd: &str) {
+    match cmd {
+        "install" | "update" | "repair" => {
+            println!("xflot {cmd} [--all-users] [--dir <path>] [--from local-package|<dir>] [--no-path] [--startup] [--desktop] [--launch] [--allow-downgrade]");
+        }
+        "uninstall" => println!("xflot uninstall [--remove-data]"),
+        "mcp" => {
+            println!("xflot mcp serve [--client <id>] [--http 127.0.0.1:49152]");
+            println!("xflot mcp clients");
+            println!("xflot mcp config <antigravity|codex|opencode|claude-code|vscode> [--configure [--yes] | --disconnect | --test]");
+        }
+        "doctor" => println!("xflot [--json] doctor — Verify installation paths, PATH, hashes, dependencies, IPC, MCP, and startup"),
+        _ => print_usage(),
+    }
+}
+
 fn print_usage() {
     println!(
-        "xflot-cli — Control xflot Dynamic Island & AI Bridge\n\
+        "xflot — Global Windows CLI, MCP Bridge & Installer\n\
          \n\
          USAGE:\n\
-           xflot-cli [--json] [--client <id>] <command> [args]\n\
-           xflot-cli mcp [--client <id>] [--http 127.0.0.1:49152]\n\
+           xflot [--json] [--client <id>] <command> [args]\n\
          \n\
-         COMMANDS:\n\
-           status                                          Show live xflot state summary\n\
+         LIFECYCLE & INSTALLATION:\n\
+           status | start | stop | restart | settings [--tab <name>]\n\
+           --version | doctor\n\
+           install | update [--from local-package|<dir>] | repair | rollback | uninstall [--remove-data]\n\
+         \n\
+         MCP & AI AGENTS:\n\
+           tools list\n\
+           mcp serve [--client <id>] [--http 127.0.0.1:49152]\n\
+           mcp clients | mcp config <antigravity|codex|opencode|claude-code|vscode> [--configure|--disconnect|--test]\n\
+         \n\
+         PRODUCTIVITY & CONTROLS:\n\
            notes list|get|create|update|append|delete|search|export\n\
            tasks list|add|complete|delete|priority|due|create-project\n\
            focus state|start|pause|resume|reset|stop|stats\n\
            media sessions|state|play|pause|next|prev|volume|mute\n\
            system overview|cpu|gpu|ram|disk|network|battery|processes|uptime|hardware|set-volume|set-brightness\n\
-           notify --title <t> [--subtitle <s>]\n\
-           appearance get|apply --preset <name>|restore\n\
-           widgets list|show|hide|delete\n\
-           agents list|register|update|complete|fail|unregister\n\
-           bridge status|audit|clients|grant|revoke|config <antigravity|codex|opencode|claude|vscode>|token-path\n\
-           call <tool_name> [--args '<json>']              Invoke any MCP tool directly"
+           notify --title <t> [--subtitle <s>] | appearance get|apply|restore\n\
+           widgets list|show|hide|delete | hub state|open|close|search | agents list|register|update|complete\n\
+           bridge status|audit|clients|grant|revoke|config|token-path | call <tool> [--args '<json>']"
     );
 }

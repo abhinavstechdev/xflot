@@ -1316,6 +1316,10 @@ impl App {
         }
     }
 
+    pub fn open_settings_tab(&mut self, category: Option<&str>) {
+        self.open_settings_window(category);
+    }
+
     fn open_settings(&mut self) {
         let active_media = self.active_media_info();
         let gdiag = self.current_glass_diagnostics();
@@ -5399,6 +5403,23 @@ impl BridgeHostContext for App {
             "status": tr.status_msg,
             "pending_online": tr.translating,
         }))
+    }
+
+    fn open_settings_window(&mut self, category: Option<&str>) {
+        self.open_settings();
+        if let Some(cat) = category {
+            if let Some(ref mut wnd) = self.settings_wnd {
+                wnd.select_category_by_name(cat);
+            }
+        }
+    }
+
+    fn request_graceful_shutdown(&mut self) {
+        let _ = self.cfg.save();
+        self.ai_bridge.permissions.save();
+        self.ai_bridge.widgets.save();
+        self.ai_bridge.save_custom_presets();
+        self.bus.push(AppEvent::Quit);
     }
 }
 

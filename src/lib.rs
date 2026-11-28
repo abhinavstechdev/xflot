@@ -2,6 +2,7 @@ pub mod activity;
 pub mod animation;
 pub mod bridge;
 pub mod core;
+pub mod installer;
 pub mod integration;
 pub mod modules;
 pub mod render;

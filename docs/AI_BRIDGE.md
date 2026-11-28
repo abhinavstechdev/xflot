@@ -55,15 +55,15 @@ External AI Agent (Antigravity / Codex / OpenCode / Claude Code / VS Code)
 
 ## 3. MCP Client Configuration (Verified Formats)
 
-Replace `<PATH_TO_XFLOT_CLI>` with the full path to `xflot-cli.exe` (or run `xflot-cli bridge config <client>` / click copy in **Preferences → AI Bridge**).
+Once xflot is installed globally (`xflot-setup-x64.exe` or **Settings → Installation**), the `xflot` CLI is on your `PATH` (for existing terminals, restart them or use the full installed path `bin\xflot.exe`; generate exact JSON/TOML snippets with `xflot mcp config <client>`).
 
 ### Google Antigravity (`~/.gemini/config/mcp_config.json` or `<workspace>/.agents/mcp_config.json`)
 ```json
 {
   "mcpServers": {
     "xflot": {
-      "command": "<PATH_TO_XFLOT_CLI>\\xflot-cli.exe",
-      "args": ["mcp", "--client", "antigravity"]
+      "command": "xflot",
+      "args": ["mcp", "serve", "--client", "antigravity"]
     }
   }
 }
@@ -72,8 +72,8 @@ Replace `<PATH_TO_XFLOT_CLI>` with the full path to `xflot-cli.exe` (or run `xfl
 ### OpenAI Codex (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.xflot]
-command = "<PATH_TO_XFLOT_CLI>\\xflot-cli.exe"
-args = ["mcp", "--client", "codex"]
+command = "xflot"
+args = ["mcp", "serve", "--client", "codex"]
 ```
 
 ### OpenCode (`~/.config/opencode/opencode.jsonc` or `./opencode.json`)
@@ -84,7 +84,7 @@ args = ["mcp", "--client", "codex"]
     "servers": {
       "xflot": {
         "type": "local",
-        "command": ["<PATH_TO_XFLOT_CLI>\\xflot-cli.exe", "mcp", "--client", "opencode"]
+        "command": ["xflot", "mcp", "serve", "--client", "opencode"]
       }
     }
   }
@@ -97,15 +97,15 @@ args = ["mcp", "--client", "codex"]
   "mcpServers": {
     "xflot": {
       "type": "stdio",
-      "command": "<PATH_TO_XFLOT_CLI>\\xflot-cli.exe",
-      "args": ["mcp", "--client", "claude-code"]
+      "command": "xflot",
+      "args": ["mcp", "serve", "--client", "claude-code"]
     }
   }
 }
 ```
 Or via CLI:
 ```powershell
-claude mcp add --transport stdio xflot -- "<PATH_TO_XFLOT_CLI>\xflot-cli.exe" mcp --client claude-code
+claude mcp add --transport stdio xflot -- xflot mcp serve --client claude-code
 ```
 
 ### VS Code MCP Client (`.vscode/mcp.json`)
@@ -114,8 +114,8 @@ claude mcp add --transport stdio xflot -- "<PATH_TO_XFLOT_CLI>\xflot-cli.exe" mc
   "servers": {
     "xflot": {
       "type": "stdio",
-      "command": "<PATH_TO_XFLOT_CLI>\\xflot-cli.exe",
-      "args": ["mcp", "--client", "vscode"]
+      "command": "xflot",
+      "args": ["mcp", "serve", "--client", "vscode"]
     }
   }
 }
@@ -189,24 +189,27 @@ All resources return `application/json`:
 
 ---
 
-## 6. CLI (`xflot-cli.exe`) Examples
+## 6. Global CLI (`xflot` / `xflot-cli.exe`) Examples
 
 ```powershell
-# Grant workspace permissions to an external agent client
-xflot-cli bridge grant --client antigravity --workspace
+# Lifecycle, diagnostics, and global installation
+xflot doctor
+xflot start
+xflot status --json
+xflot settings
+xflot tools list
 
-# Generate verified client config snippet
-xflot-cli bridge config codex
-
-# Run MCP server over stdio or loopback HTTP
-xflot-cli mcp --client claude-code
-xflot-cli mcp --http 127.0.0.1:49152
+# Grant workspace permissions & generate/configure MCP clients
+xflot bridge grant --client antigravity --workspace
+xflot mcp config codex
+xflot mcp serve --client claude-code
+xflot mcp serve --http 127.0.0.1:49152
 
 # Direct CLI scripting (human-readable or --json)
-xflot-cli --json status
-xflot-cli notes create --title "Daily Log" --content "- Implemented pipe IPC" --tags "work" --folder "Eng"
-xflot-cli tasks add --title "Verify release build" --priority high --project "xflot"
-xflot-cli focus start --minutes 40
-xflot-cli notify --title "Build Complete" --subtitle "Zero warnings"
-xflot-cli call widgets.list
+xflot --json status
+xflot notes create --title "Daily Log" --content "- Implemented pipe IPC" --tags "work" --folder "Eng"
+xflot tasks add --title "Verify release build" --priority high --project "xflot"
+xflot focus start --minutes 40
+xflot notify --title "Build Complete" --subtitle "Zero warnings"
+xflot call widgets.list
 ```
