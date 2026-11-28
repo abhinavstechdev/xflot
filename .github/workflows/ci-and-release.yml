@@ -144,7 +144,14 @@ jobs:
           XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
           XFLOT_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $notes = (git log -5 --pretty=format:"- %h %s" | Out-String).Trim()
+          $notes = @(
+            '- Testing GitHub automatic update detection.'
+            '- Testing Dynamic Island update notifications.'
+            '- Testing download progress and cancellation.'
+            '- Testing safe installation and restart.'
+            '- Testing user data preservation.'
+            '- Testing global CLI and MCP connectivity after updating.'
+          ) -join "`n"
           .\scripts\package.ps1 `
             -SkipBump `
             -Channel $env:XFLOT_RELEASE_CHANNEL `
@@ -165,7 +172,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release (Stable on tags/manual, Prerelease on main dev)
-        if: steps.meta.outputs.publish == 'true'
+        if: steps.meta.outputs.publish == 'true' && steps.meta.outputs.channel == 'dev'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -180,7 +187,7 @@ jobs:
           $ver = $relMeta.version
 
           $title = if ($pre) {
-            "xflot Dev Build $bnum (v$ver)"
+            "xflot — Automatic Update System Test"
           } else {
             "xflot $tag — Build $bnum"
           }
