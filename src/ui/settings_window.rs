@@ -1,0 +1,2066 @@
+use crate::animation::portal::{draw_portal_glass_indicator, IndicatorRect, PortalIndicator};
+use crate::core::config::{
+    BackgroundStyle, ClickBehavior, CompactSysMetric, Config, HoverBehavior, Preset, SysCardKind,
+    SysMonPerfMode,
+};
+use crate::core::events::{AppEvent, EventBus, NotificationAccessState};
+use crate::core::profiler::PerfSnapshot;
+use crate::integration::startup::set_launch_at_startup;
+use crate::render::device::RenderDevice;
+use crate::render::theme::{rgba, ThemeTokens};
+use crate::window::monitor::enumerate_monitors;
+use std::cell::RefCell;
+use std::rc::Rc;
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, GWLP_USERDATA, HWND_TOP, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_PAINT, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+};
+
+const WND_W: f32 = 736.0;
+const WND_H: f32 = 584.0;
+const TIMER_PORTAL_ID: usize = 42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsCategory {
+    Appearance = 0,
+    GlassStudio = 1,
+    Taskbar = 2,
+    Behavior = 3,
+    AutoHide = 4,
+    ModulesPerf = 5,
+    SystemMon = 6,
+    SmartActivities = 7,
+}
+
+#[derive(Clone)]
+enum SettingAction {
+    Category(SettingsCategory),
+    Preset(Preset),
+    BgStyle(BackgroundStyle),
+    HoverBeh(HoverBehavior),
+    ClickBeh(ClickBehavior),
+    HoverReveal(crate::core::config::HoverRevealTarget),
+    ToggleReducedMotion,
+    ToggleUltraLow,
+    ToggleAutoHide,
+    ToggleAutoCollapse,
+    ToggleStartup,
+    ToggleAutoHideApp,
+    ToggleAlwaysOnTop,
+    TogglePeekVisible,
+    ToggleGamingMode,
+    StepPeekWidth(f32),
+    StepPeekHeight(f32),
+    StepHoverDelayMs(i64),
+    StepHideDelayMs(i64),
+    ToggleModMedia,
+    ToggleModSysMon,
+    ToggleModSysEvents,
+    ToggleModProductivity,
+    ToggleModFileTray,
+    SetSysMonPerfMode(SysMonPerfMode),
+    ToggleSysMonCompact,
+    ToggleSysMonOverride,
+    ToggleSysMonCompactMetric(CompactSysMetric),
+    StepWarnTemp(f32),
+    StepCritTemp(f32),
+    ToggleThermalAlerts,
+    ToggleSysCard(SysCardKind),
+    MoveSysCard(SysCardKind, i32),
+    RestoreSysCards,
+    StepFocusMins(i32),
+    StepShortBreakMins(i32),
+    StepLongBreakMins(i32),
+    ToggleFocusAutoBreak,
+    ToggleFocusDnd,
+    ToggleFocusSleepPolicy,
+    StepMediaExpiry(i32),
+    ToggleExcludeActiveMedia,
+    RemoveMediaExclude(usize),
+    ClearMediaExcludes,
+    RequestNotifAccess,
+    ToggleNotifEnabled,
+    CycleNotifPrivacy,
+    ToggleNotifGrouping,
+    ToggleNotifDnd,
+    ToggleNotifFocusSuppress,
+    ToggleNotifHistory,
+    ToggleNotifSound,
+    CycleFullscreenPolicy,
+    CyclePriorityPreset,
+    ToggleRestorePeek,
+    ToggleSmartKind(&'static str),
+    StepSmartDur(usize, i64),
+    StepOpacity(f32),
+    StepOffsetY(f32),
+    StepSpeed(f32),
+    CycleMonitor,
+    ToggleNavLabels,
+    ToggleHubHotkey,
+    ResetHubTools,
+    StudioSelectTarget(bool),
+    StudioSyncBoth,
+    SetGlassQuality(crate::core::config::GlassQualityMode),
+    ApplyGlassPreset(crate::core::config::GlassMaterialPreset),
+    SetGlassGeometry(crate::core::config::GeometryStyle),
+    ToggleGlassAdaptiveContrast,
+    StepGlassProp(u8, f32),
+    SetGlassTint([u8; 3]),
+    SetTaskbarMode(crate::core::config::TaskbarOperatingMode),
+    RestoreOriginalTaskbar,
+    SetTaskbarVisibility(crate::core::config::TaskbarVisibilityMode),
+    SetTaskbarAlign(crate::core::config::TaskbarAlignment),
+    StepTaskbarMetric(u8, f32),
+    ToggleTaskbarOpt(u8),
+    ToggleTaskbarWidget(u8),
+    ResetDefaults,
+    Close,
+}
+
+struct SettingBtn {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: SettingAction,
+}
+
+struct SettingsState {
+    hwnd: HWND,
+    dev: RenderDevice,
+    brush: ID2D1SolidColorBrush,
+    fmt_h1: IDWriteTextFormat,
+    fmt_label: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
+    cfg: Config,
+    perf: PerfSnapshot,
+    active_media: Option<(String, String)>,
+    notif_access: NotificationAccessState,
+    notif_history_len: usize,
+    bus: EventBus,
+    category: SettingsCategory,
+    cat_portal: PortalIndicator,
+    preset_portal: PortalIndicator,
+    bg_portal: PortalIndicator,
+    hover_portal: PortalIndicator,
+    click_portal: PortalIndicator,
+    reveal_portal: PortalIndicator,
+    sysmon_perf_portal: PortalIndicator,
+    anim_timer_on: bool,
+    btns: Vec<SettingBtn>,
+    studio_target_taskbar: bool,
+    closed: bool,
+}
+
+pub struct SettingsWindow {
+    state: std::mem::ManuallyDrop<Rc<RefCell<SettingsState>>>,
+    hwnd: HWND,
+}
+
+impl SettingsWindow {
+    pub fn open(
+        cfg: Config,
+        perf: PerfSnapshot,
+        bus: EventBus,
+        active_media: Option<(String, String)>,
+        notif_access: NotificationAccessState,
+        notif_history_len: usize,
+    ) -> Result<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let class_name = w!("xflot_settings_wnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(settings_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let ex_style = WS_EX_APPWINDOW;
+            let sys_dpi = GetDpiForSystem().max(96);
+            let sys_scale = sys_dpi as f32 / 96.0;
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: (WND_W * sys_scale).round() as i32,
+                bottom: (WND_H * sys_scale).round() as i32,
+            };
+            let _ = AdjustWindowRectExForDpi(&mut wr, style, false, ex_style, sys_dpi);
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("xflot Settings"),
+                style,
+                140,
+                100,
+                wr.right - wr.left,
+                wr.bottom - wr.top,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = dpi as f32 / 96.0;
+            let mut exact_rc = RECT {
+                left: 0,
+                top: 0,
+                right: (WND_W * scale).round() as i32,
+                bottom: (WND_H * scale).round() as i32,
+            };
+            let _ = AdjustWindowRectExForDpi(&mut exact_rc, style, false, ex_style, dpi);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                exact_rc.right - exact_rc.left,
+                exact_rc.bottom - exact_rc.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let cw = (client.right - client.left).max(1) as u32;
+            let ch = (client.bottom - client.top).max(1) as u32;
+
+            let dev = RenderDevice::new_for_hwnd(hwnd, cw, ch, dpi as f32)?;
+            let rt: ID2D1RenderTarget = dev.d2d_context.cast()?;
+            let brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
+
+            let fmt_h1 = make_fmt(&dev, DWRITE_FONT_WEIGHT_BOLD, 18.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let fmt_label = make_fmt(&dev, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let fmt_btn = make_fmt(&dev, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            let preset_idx = Preset::all().iter().position(|p| *p == cfg.preset).unwrap_or(1);
+            let bg_idx = bg_index(cfg.background_style);
+            let hover_idx = hover_index(cfg.hover_behavior);
+            let click_idx = click_index(cfg.click_behavior);
+
+            let state = Rc::new(RefCell::new(SettingsState {
+                hwnd,
+                dev,
+                brush,
+                fmt_h1,
+                fmt_label,
+                fmt_btn,
+                perf,
+                active_media,
+                notif_access,
+                notif_history_len,
+                bus,
+                category: SettingsCategory::Appearance,
+                cat_portal: PortalIndicator::new(0),
+                preset_portal: PortalIndicator::new(preset_idx),
+                bg_portal: PortalIndicator::new(bg_idx),
+                hover_portal: PortalIndicator::new(hover_idx),
+                click_portal: PortalIndicator::new(click_idx),
+                reveal_portal: PortalIndicator::new(reveal_index(cfg.auto_hide.hover_target)),
+                sysmon_perf_portal: PortalIndicator::new(cfg.sysmon.perf_mode.index()),
+                cfg,
+                anim_timer_on: false,
+                btns: Vec::new(),
+                studio_target_taskbar: false,
+                closed: false,
+            }));
+
+            let raw_rc = Rc::into_raw(state.clone());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_rc as isize);
+
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.render();
+            }
+
+            Ok(Self {
+                state: std::mem::ManuallyDrop::new(state),
+                hwnd,
+            })
+        }
+    }
+
+    pub fn update_perf(
+        &mut self,
+        perf: PerfSnapshot,
+        cfg: &Config,
+        active_media: Option<(String, String)>,
+        notif_access: NotificationAccessState,
+        notif_history_len: usize,
+    ) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.closed {
+                return;
+            }
+            s.perf = perf;
+            s.cfg = cfg.clone();
+            s.active_media = active_media;
+            s.notif_access = notif_access;
+            s.notif_history_len = notif_history_len;
+            if !s.any_portal_active() {
+                s.render();
+            }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.try_borrow().map(|s| s.closed).unwrap_or(false)
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn select_studio_and_export(&self, path: &str) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.category = SettingsCategory::GlassStudio;
+            s.cat_portal.select(
+                1,
+                IndicatorRect { x: 109.0, y: 54.0, w: 80.0, h: 30.0, radius: 15.0 },
+                true,
+                1.0,
+            );
+            s.render();
+            s.render();
+            let _ = s.dev.export_png(path);
+        }
+    }
+
+    pub fn select_taskbar_and_export(&self, path: &str) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.category = SettingsCategory::Taskbar;
+            s.cat_portal.select(
+                2,
+                IndicatorRect { x: 194.0, y: 54.0, w: 80.0, h: 30.0, radius: 15.0 },
+                true,
+                1.0,
+            );
+            s.render();
+            s.render();
+            let _ = s.dev.export_png(path);
+        }
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PORTAL_ID);
+            let raw = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            if !raw.is_null() {
+                drop(Rc::from_raw(raw));
+            }
+            // Release RenderDevice / SwapChain BEFORE DestroyWindow destroys the HWND
+            std::mem::ManuallyDrop::drop(&mut self.state);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl SettingsState {
+    fn any_portal_active(&self) -> bool {
+        self.cat_portal.is_active()
+            || self.preset_portal.is_active()
+            || self.bg_portal.is_active()
+            || self.hover_portal.is_active()
+            || self.click_portal.is_active()
+            || self.reveal_portal.is_active()
+            || self.sysmon_perf_portal.is_active()
+    }
+
+    fn sync_anim_timer(&mut self) {
+        let active = self.any_portal_active();
+        unsafe {
+            if active && !self.anim_timer_on {
+                let _ = SetTimer(self.hwnd, TIMER_PORTAL_ID, 8, None);
+                self.anim_timer_on = true;
+            } else if !active && self.anim_timer_on {
+                let _ = KillTimer(self.hwnd, TIMER_PORTAL_ID);
+                self.anim_timer_on = false;
+            }
+        }
+    }
+
+    fn render(&mut self) {
+        self.btns.clear();
+        let tokens = ThemeTokens::from_config(&self.cfg, None);
+        let ctx = self.dev.d2d_context.clone();
+
+        unsafe {
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.055,
+                g: 0.060,
+                b: 0.075,
+                a: 1.0,
+            }));
+
+            // Header
+            self.draw_txt(&self.fmt_h1, "xflot — Dynamic Island & Liquid Glass Studio", 24.0, 14.0, 490.0, 44.0, tokens.text_primary);
+            self.draw_btn("Reset Defaults", 514.0, 16.0, 114.0, 28.0, false, &tokens, SettingAction::ResetDefaults);
+            self.draw_btn("Done", 636.0, 16.0, 72.0, 28.0, true, &tokens, SettingAction::Close);
+
+            // Category Selector Bar with Portal Transformation
+            let cats = [
+                (SettingsCategory::Appearance, "Island"),
+                (SettingsCategory::GlassStudio, "Glass Studio"),
+                (SettingsCategory::Taskbar, "Taskbar"),
+                (SettingsCategory::Behavior, "Behavior"),
+                (SettingsCategory::AutoHide, "Auto-Hide"),
+                (SettingsCategory::ModulesPerf, "Modules"),
+                (SettingsCategory::SystemMon, "System"),
+                (SettingsCategory::SmartActivities, "Activities"),
+            ];
+            let cat_track_x = 24.0;
+            let cat_track_y = 54.0;
+            let cat_w = 80.0;
+            let cat_h = 30.0;
+            let cat_gap = 5.0;
+            self.draw_recessed_track(cat_track_x - 3.0, cat_track_y - 3.0, 682.0, cat_h + 6.0, 18.0);
+            for (i, (c, _)) in cats.iter().enumerate() {
+                let bx = cat_track_x + i as f32 * (cat_w + cat_gap);
+                let rect = IndicatorRect {
+                    x: bx,
+                    y: cat_track_y,
+                    w: cat_w,
+                    h: cat_h,
+                    radius: 15.0,
+                };
+                if self.category == *c {
+                    self.cat_portal.sync_rect(i, rect);
+                }
+                self.btns.push(SettingBtn {
+                    x: bx,
+                    y: cat_track_y,
+                    w: cat_w,
+                    h: cat_h,
+                    action: SettingAction::Category(*c),
+                });
+            }
+            if let Some(frame) = self.cat_portal.evaluate() {
+                draw_portal_glass_indicator(&ctx, &self.brush, &frame, &tokens, 1.0);
+            }
+            for (i, (c, label)) in cats.iter().enumerate() {
+                let bx = cat_track_x + i as f32 * (cat_w + cat_gap);
+                self.draw_txt(
+                    &self.fmt_btn,
+                    label,
+                    bx + 4.0,
+                    cat_track_y,
+                    bx + cat_w - 4.0,
+                    cat_track_y + cat_h,
+                    if self.category == *c { tokens.text_primary } else { tokens.text_secondary },
+                );
+            }
+
+            // Category Body
+            match self.category {
+                SettingsCategory::Appearance => self.render_appearance(&ctx, &tokens),
+                SettingsCategory::GlassStudio => self.render_glass_studio(&tokens),
+                SettingsCategory::Taskbar => self.render_taskbar(&tokens),
+                SettingsCategory::Behavior => self.render_behavior(&ctx, &tokens),
+                SettingsCategory::AutoHide => self.render_auto_hide(&ctx, &tokens),
+                SettingsCategory::ModulesPerf => self.render_modules_perf(&ctx, &tokens),
+                SettingsCategory::SystemMon => self.render_system_mon(&ctx, &tokens),
+                SettingsCategory::SmartActivities => self.render_smart_activities(&tokens),
+            }
+
+            // Persistent Footer Telemetry Bar
+            self.brush.SetColor(&rgba(255, 255, 255, 0.04));
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 24.0,
+                        top: 492.0,
+                        right: 708.0,
+                        bottom: 556.0,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                },
+                &self.brush,
+            );
+            let line1 = format!(
+                "Working Set: {:.2} MB   |   CPU: {:.2}%   |   Startup: {:.1} ms   |   Avg Frame: {:.2} ms",
+                self.perf.working_set_mb, self.perf.cpu_pct, self.perf.startup_ms, self.perf.avg_frame_ms
+            );
+            let line2 = format!(
+                "Frames: {}   |   Idle Skips (0% GPU): {}   |   Drops: {}   |   Quality: {}",
+                self.perf.frames_rendered, self.perf.idle_skips, self.perf.frame_drops, self.cfg.glass_quality.label()
+            );
+            self.draw_txt(&self.fmt_label, &line1, 38.0, 500.0, 696.0, 524.0, tokens.text_primary);
+            self.draw_txt(&self.fmt_label, &line2, 38.0, 524.0, 696.0, 548.0, tokens.text_secondary);
+
+            let _ = ctx.EndDraw(None, None);
+        }
+        let _ = self.dev.present(true);
+        self.sync_anim_timer();
+    }
+
+    unsafe fn render_appearance(&mut self, ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
+        self.draw_txt(&self.fmt_label, "Visual Presets", 24.0, 102.0, 220.0, 122.0, tokens.text_secondary);
+        self.draw_recessed_track(21.0, 126.0, 638.0, 36.0, 18.0);
+        let bw = 100.0;
+        let gap = 6.0;
+        for (i, p) in Preset::all().iter().enumerate() {
+            let px = 24.0 + i as f32 * (bw + gap);
+            let rect = IndicatorRect {
+                x: px,
+                y: 130.0,
+                w: bw,
+                h: 28.0,
+                radius: 14.0,
+            };
+            if self.cfg.preset == *p {
+                self.preset_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: px,
+                y: 130.0,
+                w: bw,
+                h: 28.0,
+                action: SettingAction::Preset(*p),
+            });
+        }
+        if let Some(frame) = self.preset_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, p) in Preset::all().iter().enumerate() {
+            let px = 24.0 + i as f32 * (bw + gap);
+            self.draw_txt(
+                &self.fmt_btn,
+                p.label(),
+                px + 4.0,
+                130.0,
+                px + bw - 4.0,
+                158.0,
+                if self.cfg.preset == *p { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Background Glass Material Segmented Control
+        self.draw_txt(&self.fmt_label, "Surface Material", 24.0, 180.0, 220.0, 200.0, tokens.text_secondary);
+        let bgs = [
+            (BackgroundStyle::PureBlack, "Pure Black"),
+            (BackgroundStyle::LiquidGlass, "Liquid Glass"),
+            (BackgroundStyle::SpatialGlass, "Spatial Glass"),
+        ];
+        self.draw_recessed_track(21.0, 204.0, 638.0, 36.0, 18.0);
+        let sw = 206.0;
+        for (i, (bg, _)) in bgs.iter().enumerate() {
+            let sx = 24.0 + i as f32 * (sw + 7.0);
+            let rect = IndicatorRect {
+                x: sx,
+                y: 208.0,
+                w: sw,
+                h: 28.0,
+                radius: 14.0,
+            };
+            if self.cfg.background_style == *bg {
+                self.bg_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: sx,
+                y: 208.0,
+                w: sw,
+                h: 28.0,
+                action: SettingAction::BgStyle(*bg),
+            });
+        }
+        if let Some(frame) = self.bg_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, (bg, lbl)) in bgs.iter().enumerate() {
+            let sx = 24.0 + i as f32 * (sw + 7.0);
+            self.draw_txt(
+                &self.fmt_btn,
+                lbl,
+                sx + 4.0,
+                208.0,
+                sx + sw - 4.0,
+                236.0,
+                if self.cfg.background_style == *bg { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Geometry & Fine Tuning
+        self.draw_txt(&self.fmt_label, "Geometry & Placement", 24.0, 260.0, 260.0, 280.0, tokens.text_secondary);
+        let op_lbl = format!("Opacity: {:.0}%", self.cfg.opacity * 100.0);
+        self.draw_txt(&self.fmt_label, &op_lbl, 24.0, 292.0, 145.0, 318.0, tokens.text_primary);
+        self.draw_btn("-", 148.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOpacity(-0.05));
+        self.draw_btn("+", 184.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOpacity(0.05));
+
+        let off_lbl = format!("Top Offset: {:.0}px", self.cfg.offset_y);
+        self.draw_txt(&self.fmt_label, &off_lbl, 248.0, 292.0, 382.0, 318.0, tokens.text_primary);
+        self.draw_btn("-", 386.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOffsetY(-2.0));
+        self.draw_btn("+", 422.0, 292.0, 32.0, 26.0, false, tokens, SettingAction::StepOffsetY(2.0));
+
+        let spd_lbl = format!("Speed: {:.2}x", self.cfg.animation_speed);
+        self.draw_txt(&self.fmt_label, &spd_lbl, 24.0, 336.0, 145.0, 362.0, tokens.text_primary);
+        self.draw_btn("-", 148.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepSpeed(-0.1));
+        self.draw_btn("+", 184.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepSpeed(0.1));
+
+        let mon_lbl = match self.cfg.monitor_index {
+            Some(i) => format!("Display: Monitor #{}", i + 1),
+            None => "Display: Primary".to_string(),
+        };
+        self.draw_btn(&mon_lbl, 248.0, 336.0, 206.0, 28.0, false, tokens, SettingAction::CycleMonitor);
+    }
+
+    unsafe fn render_behavior(&mut self, ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
+        // Hover Behavior Segmented Control
+        self.draw_txt(&self.fmt_label, "Hover Behavior", 24.0, 102.0, 220.0, 122.0, tokens.text_secondary);
+        let hovers = [
+            (HoverBehavior::SubtleLift, "Subtle Lift"),
+            (HoverBehavior::ExpandPreview, "Expand Peek"),
+            (HoverBehavior::None, "Off"),
+        ];
+        self.draw_recessed_track(21.0, 126.0, 638.0, 36.0, 18.0);
+        let sw = 206.0;
+        for (i, (hb, _)) in hovers.iter().enumerate() {
+            let hx = 24.0 + i as f32 * (sw + 7.0);
+            let rect = IndicatorRect {
+                x: hx,
+                y: 130.0,
+                w: sw,
+                h: 28.0,
+                radius: 14.0,
+            };
+            if self.cfg.hover_behavior == *hb {
+                self.hover_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: hx,
+                y: 130.0,
+                w: sw,
+                h: 28.0,
+                action: SettingAction::HoverBeh(*hb),
+            });
+        }
+        if let Some(frame) = self.hover_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, (hb, lbl)) in hovers.iter().enumerate() {
+            let hx = 24.0 + i as f32 * (sw + 7.0);
+            self.draw_txt(
+                &self.fmt_btn,
+                lbl,
+                hx + 4.0,
+                130.0,
+                hx + sw - 4.0,
+                158.0,
+                if self.cfg.hover_behavior == *hb { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Click Behavior Segmented Control
+        self.draw_txt(&self.fmt_label, "Click Behavior", 24.0, 180.0, 220.0, 200.0, tokens.text_secondary);
+        let clicks = [
+            (ClickBehavior::ToggleExpand, "Toggle Expand"),
+            (ClickBehavior::TogglePlayPause, "Play / Pause"),
+            (ClickBehavior::OpenSettings, "Open Settings"),
+        ];
+        self.draw_recessed_track(21.0, 204.0, 638.0, 36.0, 18.0);
+        for (i, (cb, _)) in clicks.iter().enumerate() {
+            let cx = 24.0 + i as f32 * (sw + 7.0);
+            let rect = IndicatorRect {
+                x: cx,
+                y: 208.0,
+                w: sw,
+                h: 28.0,
+                radius: 14.0,
+            };
+            if self.cfg.click_behavior == *cb {
+                self.click_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: cx,
+                y: 208.0,
+                w: sw,
+                h: 28.0,
+                action: SettingAction::ClickBeh(*cb),
+            });
+        }
+        if let Some(frame) = self.click_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, (cb, lbl)) in clicks.iter().enumerate() {
+            let cx = 24.0 + i as f32 * (sw + 7.0);
+            self.draw_txt(
+                &self.fmt_btn,
+                lbl,
+                cx + 4.0,
+                208.0,
+                cx + sw - 4.0,
+                236.0,
+                if self.cfg.click_behavior == *cb { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Behavior Toggles
+        self.draw_txt(&self.fmt_label, "System & Performance Toggles", 24.0, 260.0, 280.0, 280.0, tokens.text_secondary);
+        let toggles = [
+            ("Reduced Motion", self.cfg.reduced_motion, SettingAction::ToggleReducedMotion),
+            ("Ultra-Low Mode", self.cfg.ultra_low_resource, SettingAction::ToggleUltraLow),
+            ("Auto-Hide Fullscreen", self.cfg.auto_hide_fullscreen, SettingAction::ToggleAutoHide),
+            ("Auto-Close Leave", self.cfg.auto_collapse_on_leave, SettingAction::ToggleAutoCollapse),
+            ("Gaming Mode", self.cfg.gaming_mode_enabled, SettingAction::ToggleGamingMode),
+            ("Launch at Startup", self.cfg.launch_at_startup, SettingAction::ToggleStartup),
+        ];
+        for (i, (lbl, on, act)) in toggles.into_iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let x = 24.0 + col as f32 * 213.0;
+            let y = 290.0 + row as f32 * 42.0;
+            self.draw_btn(lbl, x, y, 202.0, 30.0, on, tokens, act);
+        }
+
+        // Navigation & Productivity Hub Options
+        self.draw_txt(&self.fmt_label, "Navigation & Productivity Hub", 24.0, 382.0, 360.0, 402.0, tokens.text_secondary);
+        let nav_lbl = if self.cfg.hub.nav_display_mode == crate::core::config::NavDisplayMode::IconsAndText {
+            "Nav Mode: Icons + Text"
+        } else {
+            "Nav Mode: Icons Only"
+        };
+        self.draw_btn(
+            nav_lbl,
+            24.0,
+            408.0,
+            202.0,
+            30.0,
+            self.cfg.hub.nav_display_mode == crate::core::config::NavDisplayMode::IconsAndText,
+            tokens,
+            SettingAction::ToggleNavLabels,
+        );
+        self.draw_btn(
+            "Alt+Space Hub Hotkey",
+            237.0,
+            408.0,
+            202.0,
+            30.0,
+            self.cfg.hub.search_hotkey_enabled,
+            tokens,
+            SettingAction::ToggleHubHotkey,
+        );
+        self.draw_btn(
+            "Reset Hub Layout",
+            450.0,
+            408.0,
+            202.0,
+            30.0,
+            false,
+            tokens,
+            SettingAction::ResetHubTools,
+        );
+    }
+
+    unsafe fn render_auto_hide(&mut self, ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
+        self.draw_txt(&self.fmt_label, "Edge Auto-Hide & Window Visibility", 24.0, 102.0, 340.0, 122.0, tokens.text_secondary);
+        let toggles = [
+            ("Auto-Hide on Apps", self.cfg.auto_hide.enabled, SettingAction::ToggleAutoHideApp),
+            ("Always on Top", self.cfg.always_on_top, SettingAction::ToggleAlwaysOnTop),
+            ("Peek Handle Visible", self.cfg.auto_hide.peek_visible, SettingAction::TogglePeekVisible),
+            ("Fullscreen Exclusion", self.cfg.auto_hide_fullscreen, SettingAction::ToggleAutoHide),
+            ("Gaming Mode", self.cfg.gaming_mode_enabled, SettingAction::ToggleGamingMode),
+            ("Reduced Motion", self.cfg.reduced_motion, SettingAction::ToggleReducedMotion),
+        ];
+        for (i, (lbl, on, act)) in toggles.into_iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let x = 24.0 + col as f32 * 213.0;
+            let y = 130.0 + row as f32 * 40.0;
+            self.draw_btn(lbl, x, y, 202.0, 30.0, on, tokens, act);
+        }
+
+        // Hover Reveal Target Segmented Control with Portal Indicator
+        self.draw_txt(&self.fmt_label, "Edge Hover Reveal Mode", 24.0, 224.0, 280.0, 244.0, tokens.text_secondary);
+        let reveals = [
+            (crate::core::config::HoverRevealTarget::Compact, "Hover -> Compact Island"),
+            (crate::core::config::HoverRevealTarget::Expanded, "Hover -> Expanded Panel"),
+        ];
+        self.draw_recessed_track(21.0, 248.0, 638.0, 36.0, 18.0);
+        let rw = 312.0;
+        for (i, (rv, _)) in reveals.iter().enumerate() {
+            let rx = 24.0 + i as f32 * (rw + 8.0);
+            let rect = IndicatorRect {
+                x: rx,
+                y: 252.0,
+                w: rw,
+                h: 28.0,
+                radius: 14.0,
+            };
+            if self.cfg.auto_hide.hover_target == *rv {
+                self.reveal_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: rx,
+                y: 252.0,
+                w: rw,
+                h: 28.0,
+                action: SettingAction::HoverReveal(*rv),
+            });
+        }
+        if let Some(frame) = self.reveal_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, (rv, lbl)) in reveals.iter().enumerate() {
+            let rx = 24.0 + i as f32 * (rw + 8.0);
+            self.draw_txt(
+                &self.fmt_btn,
+                lbl,
+                rx + 4.0,
+                252.0,
+                rx + rw - 4.0,
+                280.0,
+                if self.cfg.auto_hide.hover_target == *rv { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Peek Bulge Dimensions & Hover/Hide Delays
+        self.draw_txt(&self.fmt_label, "Peek Handle & Edge Timing", 24.0, 304.0, 280.0, 324.0, tokens.text_secondary);
+        let pw_lbl = format!("Peek Width: {:.0}px", self.cfg.auto_hide.peek_width);
+        self.draw_txt(&self.fmt_label, &pw_lbl, 24.0, 336.0, 160.0, 362.0, tokens.text_primary);
+        self.draw_btn("-", 164.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepPeekWidth(-8.0));
+        self.draw_btn("+", 200.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepPeekWidth(8.0));
+
+        let ph_lbl = format!("Peek Height: {:.0}px", self.cfg.auto_hide.peek_height);
+        self.draw_txt(&self.fmt_label, &ph_lbl, 268.0, 336.0, 404.0, 362.0, tokens.text_primary);
+        self.draw_btn("-", 408.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepPeekHeight(-1.0));
+        self.draw_btn("+", 444.0, 336.0, 32.0, 26.0, false, tokens, SettingAction::StepPeekHeight(1.0));
+
+        let hd_lbl = format!("Hover Delay: {}ms", self.cfg.auto_hide.hover_delay_ms);
+        self.draw_txt(&self.fmt_label, &hd_lbl, 24.0, 380.0, 160.0, 406.0, tokens.text_primary);
+        self.draw_btn("-", 164.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHoverDelayMs(-20));
+        self.draw_btn("+", 200.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHoverDelayMs(20));
+
+        let ad_lbl = format!("Auto-Hide: {}ms", self.cfg.auto_hide.hide_delay_ms);
+        self.draw_txt(&self.fmt_label, &ad_lbl, 268.0, 380.0, 404.0, 406.0, tokens.text_primary);
+        self.draw_btn("-", 408.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHideDelayMs(-100));
+        self.draw_btn("+", 444.0, 380.0, 32.0, 26.0, false, tokens, SettingAction::StepHideDelayMs(100));
+    }
+
+    unsafe fn render_modules_perf(&mut self, _ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
+        self.draw_txt(&self.fmt_label, "Active Live Activity Modules", 24.0, 96.0, 280.0, 114.0, tokens.text_secondary);
+        let mods = [
+            ("Media (GSMTC)", self.cfg.modules.media, SettingAction::ToggleModMedia),
+            ("System Monitor", self.cfg.modules.sysmon, SettingAction::ToggleModSysMon),
+            ("System Events", self.cfg.modules.sys_events, SettingAction::ToggleModSysEvents),
+            ("Focus / Timer", self.cfg.modules.productivity, SettingAction::ToggleModProductivity),
+            ("File Shelf", self.cfg.modules.file_tray, SettingAction::ToggleModFileTray),
+        ];
+        for (i, (lbl, on, act)) in mods.into_iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let x = 24.0 + col as f32 * 213.0;
+            let y = 120.0 + row as f32 * 36.0;
+            self.draw_btn(lbl, x, y, 202.0, 28.0, on, tokens, act);
+        }
+
+        self.draw_txt(&self.fmt_label, "Focus & Pomodoro Timer", 24.0, 198.0, 280.0, 216.0, tokens.text_secondary);
+        let foc_lbl = format!("Focus: {}m", self.cfg.focus.focus_minutes);
+        self.draw_txt(&self.fmt_label, &foc_lbl, 24.0, 222.0, 130.0, 246.0, tokens.text_primary);
+        self.draw_btn("-", 132.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepFocusMins(-5));
+        self.draw_btn("+", 166.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepFocusMins(5));
+
+        let sb_lbl = format!("Short: {}m", self.cfg.focus.short_break_minutes);
+        self.draw_txt(&self.fmt_label, &sb_lbl, 236.0, 222.0, 342.0, 246.0, tokens.text_primary);
+        self.draw_btn("-", 344.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepShortBreakMins(-1));
+        self.draw_btn("+", 378.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepShortBreakMins(1));
+
+        let lb_lbl = format!("Long: {}m", self.cfg.focus.long_break_minutes);
+        self.draw_txt(&self.fmt_label, &lb_lbl, 448.0, 222.0, 554.0, 246.0, tokens.text_primary);
+        self.draw_btn("-", 556.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepLongBreakMins(-5));
+        self.draw_btn("+", 590.0, 222.0, 30.0, 24.0, false, tokens, SettingAction::StepLongBreakMins(5));
+
+        let sleep_lbl = match self.cfg.focus.sleep_policy {
+            crate::core::config::FocusSleepPolicy::ContinueDuringSleep => "Sleep: Count Elapsed",
+            crate::core::config::FocusSleepPolicy::PauseOnSleep => "Sleep: Pause Timer",
+        };
+        self.draw_btn("Auto-Start Breaks", 24.0, 254.0, 202.0, 28.0, self.cfg.focus.auto_start_breaks, tokens, SettingAction::ToggleFocusAutoBreak);
+        self.draw_btn("Focus DND (Quiet)", 237.0, 254.0, 202.0, 28.0, self.cfg.focus.enable_dnd_during_focus, tokens, SettingAction::ToggleFocusDnd);
+        self.draw_btn(sleep_lbl, 450.0, 254.0, 202.0, 28.0, false, tokens, SettingAction::ToggleFocusSleepPolicy);
+
+        self.draw_txt(&self.fmt_label, "Media Session Lifecycle & Exclusions", 24.0, 298.0, 340.0, 316.0, tokens.text_secondary);
+        let exp_s = self.cfg.media.inactive_expiry_secs;
+        let exp_lbl = if exp_s == 0 {
+            "Expiry: Off".to_string()
+        } else if exp_s < 60 {
+            format!("Expiry: {}s", exp_s)
+        } else {
+            format!("Expiry: {}m", exp_s / 60)
+        };
+        self.draw_txt(&self.fmt_label, &exp_lbl, 24.0, 322.0, 134.0, 348.0, tokens.text_primary);
+        self.draw_btn("-", 136.0, 322.0, 30.0, 26.0, false, tokens, SettingAction::StepMediaExpiry(-1));
+        self.draw_btn("+", 170.0, 322.0, 30.0, 26.0, false, tokens, SettingAction::StepMediaExpiry(1));
+
+        if let Some((ref aumid, ref label)) = self.active_media {
+            let excluded = self.cfg.media.is_excluded(aumid, label);
+            let short_name: String = label.chars().take(14).collect();
+            let btn_lbl = if excluded {
+                format!("Unblock: {}", short_name)
+            } else {
+                format!("Exclude: {}", short_name)
+            };
+            self.draw_btn(&btn_lbl, 218.0, 322.0, 210.0, 26.0, excluded, tokens, SettingAction::ToggleExcludeActiveMedia);
+        } else {
+            self.draw_txt(&self.fmt_label, "No active media session", 220.0, 322.0, 430.0, 348.0, tokens.text_secondary);
+        }
+
+        let clear_lbl = format!("Clear Excluded ({})", self.cfg.media.excluded_apps.len());
+        self.draw_btn(
+            &clear_lbl,
+            444.0,
+            322.0,
+            208.0,
+            26.0,
+            false,
+            tokens,
+            SettingAction::ClearMediaExcludes,
+        );
+
+        let mut ex_x = 24.0;
+        let mut ex_y = 356.0;
+        let ex_count = self.cfg.media.excluded_apps.len().min(6);
+        for i in 0..ex_count {
+            let item = &self.cfg.media.excluded_apps[i];
+            let w = 152.0;
+            let short_ex: String = item.chars().take(16).collect();
+            let pill = format!("× {}", short_ex);
+            self.draw_btn(&pill, ex_x, ex_y, w, 24.0, true, tokens, SettingAction::RemoveMediaExclude(i));
+            ex_x += w + 8.0;
+            if ex_x + w > 660.0 {
+                ex_x = 24.0;
+                ex_y += 28.0;
+            }
+        }
+
+        self.draw_txt(&self.fmt_label, "Privacy & Local Execution", 24.0, 424.0, 300.0, 444.0, tokens.text_secondary);
+        self.draw_txt(
+            &self.fmt_label,
+            "100% local-first execution. Zero telemetry, zero background subprocesses, zero network calls.",
+            24.0,
+            448.0,
+            650.0,
+            474.0,
+            tokens.text_primary,
+        );
+    }
+
+    unsafe fn render_system_mon(&mut self, ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, tokens: &ThemeTokens) {
+        self.draw_txt(&self.fmt_label, "System Monitor Mode & Telemetry", 24.0, 96.0, 380.0, 114.0, tokens.text_secondary);
+        self.draw_btn(
+            if self.cfg.modules.sysmon { "Monitoring: Enabled" } else { "Monitoring: Paused" },
+            456.0,
+            92.0,
+            196.0,
+            24.0,
+            self.cfg.modules.sysmon,
+            tokens,
+            SettingAction::ToggleModSysMon,
+        );
+        self.draw_recessed_track(21.0, 120.0, 638.0, 34.0, 17.0);
+        let sw = 206.0;
+        let perf_modes = [
+            (SysMonPerfMode::Eco, "Eco (2.5s · Static)"),
+            (SysMonPerfMode::Balanced, "Balanced (1.0s)"),
+            (SysMonPerfMode::RealTime, "Real-time (0.5s)"),
+        ];
+        for (i, (pm, _)) in perf_modes.iter().enumerate() {
+            let sx = 24.0 + i as f32 * (sw + 7.0);
+            let rect = IndicatorRect { x: sx, y: 124.0, w: sw, h: 26.0, radius: 13.0 };
+            if self.cfg.sysmon.perf_mode == *pm {
+                self.sysmon_perf_portal.sync_rect(i, rect);
+            }
+            self.btns.push(SettingBtn {
+                x: sx,
+                y: 124.0,
+                w: sw,
+                h: 26.0,
+                action: SettingAction::SetSysMonPerfMode(*pm),
+            });
+        }
+        if let Some(frame) = self.sysmon_perf_portal.evaluate() {
+            draw_portal_glass_indicator(ctx, &self.brush, &frame, tokens, 1.0);
+        }
+        for (i, (pm, lbl)) in perf_modes.iter().enumerate() {
+            let sx = 24.0 + i as f32 * (sw + 7.0);
+            self.draw_txt(
+                &self.fmt_btn,
+                lbl,
+                sx + 4.0,
+                124.0,
+                sx + sw - 4.0,
+                150.0,
+                if self.cfg.sysmon.perf_mode == *pm { tokens.text_primary } else { tokens.text_secondary },
+            );
+        }
+
+        // Compact Capsule & Metric Customization
+        self.draw_btn(
+            "Compact System Capsule",
+            24.0,
+            166.0,
+            308.0,
+            26.0,
+            self.cfg.sysmon.compact_enabled,
+            tokens,
+            SettingAction::ToggleSysMonCompact,
+        );
+        self.draw_btn(
+            "Override Active Media/Focus",
+            344.0,
+            166.0,
+            308.0,
+            26.0,
+            self.cfg.sysmon.compact_override_priority,
+            tokens,
+            SettingAction::ToggleSysMonOverride,
+        );
+        self.draw_txt(&self.fmt_label, "Compact Metrics (up to 3):", 24.0, 200.0, 260.0, 218.0, tokens.text_secondary);
+        let all_m = CompactSysMetric::all();
+        let mw = 84.0;
+        let mgap = 7.0;
+        for (i, m) in all_m.iter().enumerate() {
+            let mx = 24.0 + i as f32 * (mw + mgap);
+            let active = self.cfg.sysmon.compact_metrics.contains(m);
+            self.draw_btn(
+                m.label(),
+                mx,
+                222.0,
+                mw,
+                24.0,
+                active,
+                tokens,
+                SettingAction::ToggleSysMonCompactMetric(*m),
+            );
+        }
+
+        // Configurable Thermal Warnings
+        self.draw_txt(&self.fmt_label, "Thermal Warnings", 24.0, 256.0, 220.0, 274.0, tokens.text_secondary);
+        let warn_lbl = format!("Warn: {:.0}°C", self.cfg.sysmon.warn_temp_c);
+        self.draw_txt(&self.fmt_label, &warn_lbl, 24.0, 280.0, 114.0, 304.0, tokens.text_primary);
+        self.draw_btn("-", 116.0, 280.0, 28.0, 24.0, false, tokens, SettingAction::StepWarnTemp(-2.0));
+        self.draw_btn("+", 148.0, 280.0, 28.0, 24.0, false, tokens, SettingAction::StepWarnTemp(2.0));
+
+        let crit_lbl = format!("Crit: {:.0}°C", self.cfg.sysmon.crit_temp_c);
+        self.draw_txt(&self.fmt_label, &crit_lbl, 206.0, 280.0, 294.0, 304.0, tokens.text_primary);
+        self.draw_btn("-", 296.0, 280.0, 28.0, 24.0, false, tokens, SettingAction::StepCritTemp(-2.0));
+        self.draw_btn("+", 328.0, 280.0, 28.0, 24.0, false, tokens, SettingAction::StepCritTemp(2.0));
+
+        self.draw_btn(
+            "Thermal Alert Notifications",
+            396.0,
+            280.0,
+            256.0,
+            24.0,
+            self.cfg.sysmon.thermal_alerts,
+            tokens,
+            SettingAction::ToggleThermalAlerts,
+        );
+
+        // Bento Cards: Enable/Disable & Reorder
+        self.draw_txt(&self.fmt_label, "Bento Cards (Toggle & Order)", 24.0, 318.0, 320.0, 336.0, tokens.text_secondary);
+        self.draw_btn("Restore Order", 522.0, 314.0, 130.0, 24.0, false, tokens, SettingAction::RestoreSysCards);
+
+        let order = self.cfg.sysmon.normalized_order();
+        for (i, &card) in order.iter().take(6).enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let bx = 24.0 + col as f32 * 213.0;
+            let by = 346.0 + row as f32 * 40.0;
+            let on = self.cfg.sysmon.is_card_enabled(card);
+            let lbl = format!("{}. {}", i + 1, card.label());
+            self.draw_btn(&lbl, bx, by, 136.0, 28.0, on, tokens, SettingAction::ToggleSysCard(card));
+            self.draw_btn("◀", bx + 140.0, by, 28.0, 28.0, false, tokens, SettingAction::MoveSysCard(card, -1));
+            self.draw_btn("▶", bx + 172.0, by, 28.0, 28.0, false, tokens, SettingAction::MoveSysCard(card, 1));
+        }
+    }
+
+    unsafe fn render_smart_activities(&mut self, tokens: &ThemeTokens) {
+        self.draw_txt(&self.fmt_label, "Windows Notifications & Access", 24.0, 96.0, 320.0, 114.0, tokens.text_secondary);
+        let acc_lbl = format!("Listener: {}", self.notif_access.short_label());
+        self.draw_txt(&self.fmt_label, &acc_lbl, 24.0, 120.0, 285.0, 144.0, tokens.text_primary);
+        self.draw_btn(
+            "Request Access",
+            288.0,
+            118.0,
+            118.0,
+            26.0,
+            matches!(self.notif_access, NotificationAccessState::Allowed),
+            tokens,
+            SettingAction::RequestNotifAccess,
+        );
+        self.draw_btn(
+            "Toasts On",
+            414.0,
+            118.0,
+            96.0,
+            26.0,
+            self.cfg.smart.notifications.enabled,
+            tokens,
+            SettingAction::ToggleNotifEnabled,
+        );
+        let priv_lbl = format!("Privacy: {}", self.cfg.smart.notifications.privacy_mode.label());
+        self.draw_btn(&priv_lbl, 518.0, 118.0, 134.0, 26.0, false, tokens, SettingAction::CycleNotifPrivacy);
+
+        self.draw_btn("Group by App", 24.0, 152.0, 120.0, 26.0, self.cfg.smart.notifications.grouping_by_app, tokens, SettingAction::ToggleNotifGrouping);
+        self.draw_btn("Respect Win DND", 150.0, 152.0, 132.0, 26.0, self.cfg.smart.notifications.respect_windows_dnd, tokens, SettingAction::ToggleNotifDnd);
+        self.draw_btn("Quiet in Focus", 288.0, 152.0, 124.0, 26.0, self.cfg.smart.notifications.suppress_during_focus, tokens, SettingAction::ToggleNotifFocusSuppress);
+        let hist_lbl = format!("History ({})", self.notif_history_len);
+        self.draw_btn(&hist_lbl, 418.0, 152.0, 118.0, 26.0, self.cfg.smart.notifications.history_enabled, tokens, SettingAction::ToggleNotifHistory);
+        self.draw_btn("Sound", 542.0, 152.0, 110.0, 26.0, self.cfg.smart.notifications.sound_enabled, tokens, SettingAction::ToggleNotifSound);
+
+        self.draw_txt(&self.fmt_label, "Smart Live Activity Triggers", 24.0, 188.0, 320.0, 206.0, tokens.text_secondary);
+        let t = &self.cfg.smart.toggles;
+        let items: [(&str, bool, &'static str); 12] = [
+            ("Volume", t.volume, "volume"),
+            ("Brightness", t.brightness, "brightness"),
+            ("Mute / Mic Mute", t.mute && t.mic_mute, "mute"),
+            ("Power / Charging", t.battery_charging, "charging"),
+            ("Low Battery", t.low_battery_warning, "lowbat"),
+            ("Bluetooth", t.bluetooth, "bt"),
+            ("Audio Device", t.audio_device, "audiodev"),
+            ("Wi-Fi / Ethernet", t.network && t.internet, "net"),
+            ("USB Devices", t.usb, "usb"),
+            ("Caps / NumLock", t.key_locks, "locks"),
+            ("Cam / Mic Privacy", t.camera_mic_privacy, "privacy"),
+            ("Downloads / Shots", t.downloads && t.screenshot, "dlshot"),
+        ];
+        for (i, (lbl, on, key)) in items.into_iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let bx = 24.0 + col as f32 * 213.0;
+            let by = 212.0 + row as f32 * 34.0;
+            self.draw_btn(lbl, bx, by, 204.0, 26.0, on, tokens, SettingAction::ToggleSmartKind(key));
+        }
+
+        self.draw_txt(&self.fmt_label, "Arbitration, Timing & Fullscreen Policy", 24.0, 354.0, 360.0, 372.0, tokens.text_secondary);
+        let q_lbl = format!("Controls: {:.1}s", self.cfg.smart.durations.volume_brightness_ms as f32 / 1000.0);
+        self.draw_txt(&self.fmt_label, &q_lbl, 24.0, 378.0, 134.0, 404.0, tokens.text_primary);
+        self.draw_btn("-", 136.0, 378.0, 28.0, 26.0, false, tokens, SettingAction::StepSmartDur(0, -200));
+        self.draw_btn("+", 168.0, 378.0, 28.0, 26.0, false, tokens, SettingAction::StepSmartDur(0, 200));
+
+        let a_lbl = format!("Alerts: {:.1}s", self.cfg.smart.durations.warnings_notifications_ms as f32 / 1000.0);
+        self.draw_txt(&self.fmt_label, &a_lbl, 232.0, 378.0, 336.0, 404.0, tokens.text_primary);
+        self.draw_btn("-", 338.0, 378.0, 28.0, 26.0, false, tokens, SettingAction::StepSmartDur(1, -500));
+        self.draw_btn("+", 370.0, 378.0, 28.0, 26.0, false, tokens, SettingAction::StepSmartDur(1, 500));
+
+        let fs_lbl = format!("Fullscreen: {}", self.cfg.smart.fullscreen_policy.label());
+        self.draw_btn(&fs_lbl, 434.0, 378.0, 218.0, 26.0, false, tokens, SettingAction::CycleFullscreenPolicy);
+
+        let pri_lbl = format!("Priority: {}", self.cfg.smart.priority_preset.label());
+        self.draw_btn(&pri_lbl, 24.0, 414.0, 210.0, 28.0, false, tokens, SettingAction::CyclePriorityPreset);
+        self.draw_btn("Restore Peek After", 248.0, 414.0, 180.0, 28.0, self.cfg.smart.restore_peek_after_activity, tokens, SettingAction::ToggleRestorePeek);
+        self.draw_btn("Reduced Motion", 442.0, 414.0, 210.0, 28.0, self.cfg.reduced_motion, tokens, SettingAction::ToggleReducedMotion);
+    }
+
+    unsafe fn render_glass_studio(&mut self, tokens: &ThemeTokens) {
+        use crate::core::config::{GeometryStyle, GlassMaterialPreset, GlassQualityMode};
+
+        // 1. Target Profile & Adaptive Quality Row
+        self.draw_txt(&self.fmt_label, "Appearance Studio Target", 24.0, 96.0, 220.0, 114.0, tokens.text_secondary);
+        self.draw_btn("Dynamic Island Glass", 24.0, 118.0, 148.0, 28.0, !self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(false));
+        self.draw_btn("Taskbar Glass", 178.0, 118.0, 126.0, 28.0, self.studio_target_taskbar, tokens, SettingAction::StudioSelectTarget(true));
+        self.draw_btn("Sync Both", 310.0, 118.0, 88.0, 28.0, false, tokens, SettingAction::StudioSyncBoth);
+
+        self.draw_txt(&self.fmt_label, "Adaptive Render Quality", 418.0, 96.0, 680.0, 114.0, tokens.text_secondary);
+        for (i, qm) in GlassQualityMode::all().iter().enumerate() {
+            let x = 418.0 + i as f32 * 73.0;
+            self.draw_btn(qm.label(), x, 118.0, 68.0, 28.0, self.cfg.glass_quality == *qm, tokens, SettingAction::SetGlassQuality(*qm));
+        }
+
+        // Snapshot target profile
+        let prof = if self.studio_target_taskbar {
+            self.cfg.taskbar_glass.clone()
+        } else {
+            self.cfg.island_glass.clone()
+        };
+
+        // 2. Material Presets (6 presets)
+        self.draw_txt(&self.fmt_label, "Liquid Glass Material Preset", 24.0, 156.0, 280.0, 174.0, tokens.text_secondary);
+        for (i, preset) in GlassMaterialPreset::all().iter().enumerate() {
+            let x = 24.0 + i as f32 * 114.0;
+            self.draw_btn(preset.label(), x, 178.0, 108.0, 28.0, prof.preset == *preset, tokens, SettingAction::ApplyGlassPreset(*preset));
+        }
+
+        // 3. Container Geometry & Tint Palette Row
+        self.draw_txt(&self.fmt_label, "Geometry & Tint Color", 24.0, 214.0, 260.0, 232.0, tokens.text_secondary);
+        for (i, gs) in GeometryStyle::all().iter().enumerate() {
+            let x = 24.0 + i as f32 * 114.0;
+            self.draw_btn(gs.label(), x, 236.0, 108.0, 26.0, prof.geometry_style == *gs, tokens, SettingAction::SetGlassGeometry(*gs));
+        }
+        self.draw_btn("Adaptive Contrast", 252.0, 236.0, 134.0, 26.0, prof.adaptive_contrast, tokens, SettingAction::ToggleGlassAdaptiveContrast);
+
+        let tints: [(&str, [u8; 3]); 4] = [
+            ("Obsidian", [16, 20, 30]),
+            ("Frost", [224, 236, 252]),
+            ("Ice Blue", [168, 210, 255]),
+            ("Slate", [42, 48, 62]),
+        ];
+        for (i, (lbl, rgb)) in tints.iter().enumerate() {
+            let x = 396.0 + i as f32 * 78.0;
+            self.draw_btn(lbl, x, 236.0, 73.0, 26.0, prof.tint_color == *rgb, tokens, SettingAction::SetGlassTint(*rgb));
+        }
+
+        // 4. Real-Time Optical Property Controls (10 parameters in clean 2-column grid)
+        self.draw_txt(&self.fmt_label, "Optical Shader Calibration (Live Preview)", 24.0, 272.0, 380.0, 290.0, tokens.text_secondary);
+        let props: [(u8, String, f32); 10] = [
+            (0, format!("Blur: {:.0} px", prof.blur_radius), 2.0),
+            (1, format!("Refraction: {:.0}%", prof.refraction_intensity * 100.0), 0.05),
+            (2, format!("Transp.: {:.0}%", prof.transparency * 100.0), 0.05),
+            (3, format!("Tint Str.: {:.0}%", prof.tint_strength * 100.0), 0.05),
+            (4, format!("Reflection: {:.0}%", prof.reflection_intensity * 100.0), 0.05),
+            (5, format!("Dispersion: {:.0}%", prof.chromatic_dispersion * 100.0), 0.04),
+            (6, format!("Edge Rim: {:.2} px", prof.edge_thickness), 0.15),
+            (7, format!("Shadow: {:.0}%", prof.shadow_intensity * 100.0), 0.05),
+            (8, format!("Curvature: {:.0} px", prof.corner_curvature), 2.0),
+            (9, format!("Speed: {:.2}x", prof.animation_speed), 0.1),
+        ];
+        for (idx, (id, lbl, step)) in props.into_iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let bx = 24.0 + col as f32 * 348.0;
+            let by = 296.0 + row as f32 * 36.0;
+            self.draw_txt(&self.fmt_label, &lbl, bx, by, bx + 168.0, by + 26.0, tokens.text_primary);
+            self.draw_btn("-", bx + 172.0, by, 38.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, -step));
+            self.draw_btn("+", bx + 216.0, by, 38.0, 26.0, false, tokens, SettingAction::StepGlassProp(id, step));
+        }
+    }
+
+    unsafe fn render_taskbar(&mut self, tokens: &ThemeTokens) {
+        use crate::core::config::{GeometryStyle, TaskbarAlignment, TaskbarOperatingMode, TaskbarVisibilityMode};
+
+        // 1. Operating Mode + Safe Restoration
+        self.draw_txt(&self.fmt_label, "Taskbar Operating Mode & OS Recovery", 24.0, 96.0, 360.0, 114.0, tokens.text_secondary);
+        for (i, mode) in TaskbarOperatingMode::all().iter().enumerate() {
+            let x = 24.0 + i as f32 * 116.0;
+            self.draw_btn(mode.label(), x, 118.0, 110.0, 28.0, self.cfg.taskbar.mode == *mode, tokens, SettingAction::SetTaskbarMode(*mode));
+        }
+        self.draw_btn("Restore Windows Taskbar (Ctrl+Alt+Shift+R)", 382.0, 118.0, 324.0, 28.0, false, tokens, SettingAction::RestoreOriginalTaskbar);
+
+        // 2. Visibility Policy
+        self.draw_txt(&self.fmt_label, "Intelligent Visibility Policy", 24.0, 156.0, 280.0, 174.0, tokens.text_secondary);
+        for (i, vis) in TaskbarVisibilityMode::all().iter().enumerate() {
+            let x = 24.0 + i as f32 * 172.0;
+            self.draw_btn(vis.label(), x, 178.0, 164.0, 28.0, self.cfg.taskbar.visibility == *vis, tokens, SettingAction::SetTaskbarVisibility(*vis));
+        }
+
+        // 3. Layout Alignment & Glass Geometry
+        self.draw_txt(&self.fmt_label, "Dock Alignment, Style & Sizing", 24.0, 214.0, 320.0, 232.0, tokens.text_secondary);
+        for (i, al) in TaskbarAlignment::all().iter().enumerate() {
+            let x = 24.0 + i as f32 * 114.0;
+            self.draw_btn(al.label(), x, 236.0, 108.0, 26.0, self.cfg.taskbar.alignment == *al, tokens, SettingAction::SetTaskbarAlign(*al));
+        }
+        for (i, gs) in GeometryStyle::all().iter().enumerate() {
+            let x = 258.0 + i as f32 * 114.0;
+            self.draw_btn(gs.label(), x, 236.0, 108.0, 26.0, self.cfg.taskbar_glass.geometry_style == *gs, tokens, SettingAction::SetGlassGeometry(*gs));
+        }
+
+        let metrics: [(u8, String, f32); 3] = [
+            (0, format!("Height: {:.0}px", self.cfg.taskbar.height_px), 2.0),
+            (1, format!("Icon: {:.0}px", self.cfg.taskbar.icon_size_px), 2.0),
+            (2, format!("Spacing: {:.0}px", self.cfg.taskbar.icon_spacing_px), 1.0),
+        ];
+        for (i, (id, lbl, st)) in metrics.into_iter().enumerate() {
+            let bx = 24.0 + i as f32 * 232.0;
+            self.draw_txt(&self.fmt_label, &lbl, bx, 274.0, bx + 110.0, 300.0, tokens.text_primary);
+            self.draw_btn("-", bx + 114.0, 274.0, 32.0, 26.0, false, tokens, SettingAction::StepTaskbarMetric(id, -st));
+            self.draw_btn("+", bx + 150.0, 274.0, 32.0, 26.0, false, tokens, SettingAction::StepTaskbarMetric(id, st));
+        }
+
+        // 4. Interactive Features & Widgets
+        self.draw_txt(&self.fmt_label, "Taskbar Features & Integrated Widgets", 24.0, 310.0, 340.0, 328.0, tokens.text_secondary);
+        let opts: [(&str, bool, SettingAction); 12] = [
+            ("Dock Magnification", self.cfg.taskbar.dock_magnification, SettingAction::ToggleTaskbarOpt(0)),
+            ("Hover Previews", self.cfg.taskbar.hover_previews, SettingAction::ToggleTaskbarOpt(1)),
+            ("Running Indicators", self.cfg.taskbar.show_running_indicators, SettingAction::ToggleTaskbarOpt(2)),
+            ("Multi-Window Dots", self.cfg.taskbar.show_window_count, SettingAction::ToggleTaskbarOpt(3)),
+            ("Start Menu Button", self.cfg.taskbar.widgets.start_button, SettingAction::ToggleTaskbarWidget(0)),
+            ("Live Media Widget", self.cfg.taskbar.widgets.media, SettingAction::ToggleTaskbarWidget(1)),
+            ("Focus Timer Widget", self.cfg.taskbar.widgets.focus, SettingAction::ToggleTaskbarWidget(2)),
+            ("Battery / Vol / Net", self.cfg.taskbar.widgets.battery, SettingAction::ToggleTaskbarWidget(3)),
+            ("Notification Bell", self.cfg.taskbar.widgets.notifications, SettingAction::ToggleTaskbarWidget(4)),
+            ("Clock & Date", self.cfg.taskbar.widgets.clock, SettingAction::ToggleTaskbarWidget(5)),
+            ("Show Desktop Edge", self.cfg.taskbar.widgets.show_desktop, SettingAction::ToggleTaskbarWidget(6)),
+            ("Fullscreen Hide", self.cfg.taskbar.auto_hide_fullscreen, SettingAction::ToggleTaskbarOpt(4)),
+        ];
+        for (i, (lbl, on, act)) in opts.into_iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let bx = 24.0 + col as f32 * 228.0;
+            let by = 334.0 + row as f32 * 36.0;
+            self.draw_btn(lbl, bx, by, 218.0, 28.0, on, tokens, act);
+        }
+    }
+
+    unsafe fn draw_recessed_track(&self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.brush.SetColor(&rgba(255, 255, 255, 0.045));
+        self.dev.d2d_context.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                radiusX: r,
+                radiusY: r,
+            },
+            &self.brush,
+        );
+    }
+
+    unsafe fn draw_txt(
+        &self,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+        l: f32,
+        t: f32,
+        r: f32,
+        b: f32,
+        col: D2D1_COLOR_F,
+    ) {
+        self.brush.SetColor(&col);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.dev.d2d_context.DrawText(
+            &wide,
+            fmt,
+            &D2D_RECT_F {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            },
+            &self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
+    unsafe fn draw_btn(
+        &mut self,
+        label: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        active: bool,
+        tokens: &ThemeTokens,
+        action: SettingAction,
+    ) {
+        self.brush.SetColor(&if active {
+            tokens.accent_soft
+        } else {
+            tokens.pill_ctrl_bg
+        });
+        self.dev.d2d_context.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                radiusX: h * 0.5,
+                radiusY: h * 0.5,
+            },
+            &self.brush,
+        );
+        self.draw_txt(
+            &self.fmt_btn,
+            label,
+            x + 4.0,
+            y,
+            x + w - 4.0,
+            y + h,
+            if active {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            },
+        );
+        self.btns.push(SettingBtn { x, y, w, h, action });
+    }
+
+    fn handle_click(&mut self, px: f32, py: f32) {
+        let found = self
+            .btns
+            .iter()
+            .find(|b| px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h)
+            .map(|b| (b.x, b.y, b.w, b.h, b.action.clone()));
+
+        let Some((bx, by, bw, bh, act)) = found else { return };
+        let rm = self.cfg.reduced_motion;
+        let spd = self.cfg.animation_speed;
+
+        match act {
+            SettingAction::Category(c) => {
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 15.0 };
+                self.cat_portal.select(c as usize, rect, rm, spd);
+                self.category = c;
+                self.render();
+                return;
+            }
+            SettingAction::Preset(p) => {
+                self.cfg.apply_preset(p);
+                let rm_now = self.cfg.reduced_motion;
+                let spd_now = self.cfg.animation_speed;
+                let idx = Preset::all().iter().position(|x| *x == p).unwrap_or(0);
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
+                self.preset_portal.select(idx, rect, rm_now, spd_now);
+                let bg_idx = bg_index(self.cfg.background_style);
+                let sw = 206.0;
+                self.bg_portal.select(
+                    bg_idx,
+                    IndicatorRect {
+                        x: 24.0 + bg_idx as f32 * (sw + 7.0),
+                        y: 208.0,
+                        w: sw,
+                        h: 28.0,
+                        radius: 14.0,
+                    },
+                    rm_now,
+                    spd_now,
+                );
+            }
+            SettingAction::BgStyle(bg) => {
+                let idx = bg_index(bg);
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
+                self.bg_portal.select(idx, rect, rm, spd);
+                self.cfg.background_style = bg;
+            }
+            SettingAction::HoverBeh(hb) => {
+                let idx = hover_index(hb);
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
+                self.hover_portal.select(idx, rect, rm, spd);
+                self.cfg.hover_behavior = hb;
+            }
+            SettingAction::ClickBeh(cb) => {
+                let idx = click_index(cb);
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
+                self.click_portal.select(idx, rect, rm, spd);
+                self.cfg.click_behavior = cb;
+            }
+            SettingAction::HoverReveal(rv) => {
+                let idx = reveal_index(rv);
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 14.0 };
+                self.reveal_portal.select(idx, rect, rm, spd);
+                self.cfg.auto_hide.hover_target = rv;
+            }
+            SettingAction::ToggleReducedMotion => self.cfg.reduced_motion = !self.cfg.reduced_motion,
+            SettingAction::ToggleUltraLow => self.cfg.ultra_low_resource = !self.cfg.ultra_low_resource,
+            SettingAction::ToggleAutoHide => self.cfg.auto_hide_fullscreen = !self.cfg.auto_hide_fullscreen,
+            SettingAction::ToggleAutoCollapse => self.cfg.auto_collapse_on_leave = !self.cfg.auto_collapse_on_leave,
+            SettingAction::ToggleAutoHideApp => self.cfg.auto_hide.enabled = !self.cfg.auto_hide.enabled,
+            SettingAction::ToggleAlwaysOnTop => self.cfg.always_on_top = !self.cfg.always_on_top,
+            SettingAction::TogglePeekVisible => self.cfg.auto_hide.peek_visible = !self.cfg.auto_hide.peek_visible,
+            SettingAction::ToggleGamingMode => self.cfg.gaming_mode_enabled = !self.cfg.gaming_mode_enabled,
+            SettingAction::StepPeekWidth(d) => {
+                self.cfg.auto_hide.peek_width = (self.cfg.auto_hide.peek_width + d).clamp(40.0, 160.0);
+            }
+            SettingAction::StepPeekHeight(d) => {
+                self.cfg.auto_hide.peek_height = (self.cfg.auto_hide.peek_height + d).clamp(4.0, 12.0);
+            }
+            SettingAction::StepHoverDelayMs(d) => {
+                self.cfg.auto_hide.hover_delay_ms = (self.cfg.auto_hide.hover_delay_ms as i64 + d).clamp(0, 600) as u64;
+            }
+            SettingAction::StepHideDelayMs(d) => {
+                self.cfg.auto_hide.hide_delay_ms = (self.cfg.auto_hide.hide_delay_ms as i64 + d).clamp(200, 5000) as u64;
+                self.cfg.auto_collapse_delay_ms = self.cfg.auto_hide.hide_delay_ms;
+            }
+            SettingAction::ToggleStartup => {
+                self.cfg.launch_at_startup = !self.cfg.launch_at_startup;
+                set_launch_at_startup(self.cfg.launch_at_startup);
+            }
+            SettingAction::ToggleModMedia => self.cfg.modules.media = !self.cfg.modules.media,
+            SettingAction::ToggleModSysMon => self.cfg.modules.sysmon = !self.cfg.modules.sysmon,
+            SettingAction::ToggleModSysEvents => self.cfg.modules.sys_events = !self.cfg.modules.sys_events,
+            SettingAction::ToggleModProductivity => self.cfg.modules.productivity = !self.cfg.modules.productivity,
+            SettingAction::ToggleModFileTray => self.cfg.modules.file_tray = !self.cfg.modules.file_tray,
+            SettingAction::SetSysMonPerfMode(pm) => {
+                let rect = IndicatorRect { x: bx, y: by, w: bw, h: bh, radius: 13.0 };
+                self.sysmon_perf_portal.select(pm.index(), rect, rm, spd);
+                self.cfg.sysmon.perf_mode = pm;
+            }
+            SettingAction::ToggleSysMonCompact => {
+                self.cfg.sysmon.compact_enabled = !self.cfg.sysmon.compact_enabled;
+            }
+            SettingAction::ToggleSysMonOverride => {
+                self.cfg.sysmon.compact_override_priority = !self.cfg.sysmon.compact_override_priority;
+            }
+            SettingAction::ToggleSysMonCompactMetric(m) => {
+                if let Some(pos) = self.cfg.sysmon.compact_metrics.iter().position(|x| *x == m) {
+                    if self.cfg.sysmon.compact_metrics.len() > 1 {
+                        self.cfg.sysmon.compact_metrics.remove(pos);
+                    }
+                } else {
+                    if self.cfg.sysmon.compact_metrics.len() >= 3 {
+                        self.cfg.sysmon.compact_metrics.remove(0);
+                    }
+                    self.cfg.sysmon.compact_metrics.push(m);
+                }
+            }
+            SettingAction::StepWarnTemp(d) => {
+                self.cfg.sysmon.warn_temp_c = (self.cfg.sysmon.warn_temp_c + d).clamp(55.0, self.cfg.sysmon.crit_temp_c - 4.0);
+            }
+            SettingAction::StepCritTemp(d) => {
+                self.cfg.sysmon.crit_temp_c = (self.cfg.sysmon.crit_temp_c + d).clamp(self.cfg.sysmon.warn_temp_c + 4.0, 110.0);
+            }
+            SettingAction::ToggleThermalAlerts => {
+                self.cfg.sysmon.thermal_alerts = !self.cfg.sysmon.thermal_alerts;
+            }
+            SettingAction::ToggleSysCard(c) => {
+                self.cfg.sysmon.toggle_card(c);
+            }
+            SettingAction::MoveSysCard(c, d) => {
+                self.cfg.sysmon.move_card(c, d);
+            }
+            SettingAction::RestoreSysCards => {
+                self.cfg.sysmon.restore_default_cards();
+            }
+            SettingAction::StepFocusMins(d) => {
+                self.cfg.focus.focus_minutes = (self.cfg.focus.focus_minutes as i32 + d).clamp(1, 120) as u32;
+            }
+            SettingAction::StepShortBreakMins(d) => {
+                self.cfg.focus.short_break_minutes = (self.cfg.focus.short_break_minutes as i32 + d).clamp(1, 60) as u32;
+            }
+            SettingAction::StepLongBreakMins(d) => {
+                self.cfg.focus.long_break_minutes = (self.cfg.focus.long_break_minutes as i32 + d).clamp(1, 60) as u32;
+            }
+            SettingAction::ToggleFocusAutoBreak => {
+                self.cfg.focus.auto_start_breaks = !self.cfg.focus.auto_start_breaks;
+            }
+            SettingAction::ToggleFocusDnd => {
+                self.cfg.focus.enable_dnd_during_focus = !self.cfg.focus.enable_dnd_during_focus;
+            }
+            SettingAction::ToggleFocusSleepPolicy => {
+                self.cfg.focus.sleep_policy = match self.cfg.focus.sleep_policy {
+                    crate::core::config::FocusSleepPolicy::ContinueDuringSleep => {
+                        crate::core::config::FocusSleepPolicy::PauseOnSleep
+                    }
+                    crate::core::config::FocusSleepPolicy::PauseOnSleep => {
+                        crate::core::config::FocusSleepPolicy::ContinueDuringSleep
+                    }
+                };
+            }
+            SettingAction::StepMediaExpiry(dir) => {
+                const STEPS: [u64; 6] = [0, 60, 300, 900, 1800, 3600];
+                let cur = self.cfg.media.inactive_expiry_secs;
+                let idx = STEPS
+                    .iter()
+                    .position(|&s| s >= cur)
+                    .unwrap_or(STEPS.len() - 1);
+                let next_idx = if dir > 0 {
+                    (idx + 1).min(STEPS.len() - 1)
+                } else {
+                    idx.saturating_sub(1)
+                };
+                self.cfg.media.inactive_expiry_secs = STEPS[next_idx];
+            }
+            SettingAction::ToggleExcludeActiveMedia => {
+                if let Some((ref aumid, ref label)) = self.active_media {
+                    if self.cfg.media.is_excluded(aumid, label) {
+                        let a_low = aumid.trim().to_ascii_lowercase();
+                        let l_low = label.trim().to_ascii_lowercase();
+                        self.cfg.media.excluded_apps.retain(|pat| {
+                            let p = pat.trim().to_ascii_lowercase();
+                            p.is_empty() || (!a_low.contains(&p) && !l_low.contains(&p))
+                        });
+                    } else {
+                        let token = if !label.trim().is_empty() {
+                            label.trim().to_string()
+                        } else {
+                            aumid.trim().to_string()
+                        };
+                        if !token.is_empty() {
+                            self.cfg.media.excluded_apps.push(token);
+                        }
+                    }
+                }
+            }
+            SettingAction::RemoveMediaExclude(i) => {
+                if i < self.cfg.media.excluded_apps.len() {
+                    self.cfg.media.excluded_apps.remove(i);
+                }
+            }
+            SettingAction::ClearMediaExcludes => {
+                self.cfg.media.excluded_apps.clear();
+            }
+            SettingAction::RequestNotifAccess => {
+                self.cfg.smart.notifications.access_requested = true;
+            }
+            SettingAction::ToggleNotifEnabled => {
+                self.cfg.smart.notifications.enabled = !self.cfg.smart.notifications.enabled;
+            }
+            SettingAction::CycleNotifPrivacy => {
+                self.cfg.smart.notifications.privacy_mode =
+                    self.cfg.smart.notifications.privacy_mode.next();
+            }
+            SettingAction::ToggleNotifGrouping => {
+                self.cfg.smart.notifications.grouping_by_app =
+                    !self.cfg.smart.notifications.grouping_by_app;
+            }
+            SettingAction::ToggleNotifDnd => {
+                self.cfg.smart.notifications.respect_windows_dnd =
+                    !self.cfg.smart.notifications.respect_windows_dnd;
+            }
+            SettingAction::ToggleNotifFocusSuppress => {
+                self.cfg.smart.notifications.suppress_during_focus =
+                    !self.cfg.smart.notifications.suppress_during_focus;
+            }
+            SettingAction::ToggleNotifHistory => {
+                self.cfg.smart.notifications.history_enabled =
+                    !self.cfg.smart.notifications.history_enabled;
+            }
+            SettingAction::ToggleNotifSound => {
+                self.cfg.smart.notifications.sound_enabled =
+                    !self.cfg.smart.notifications.sound_enabled;
+            }
+            SettingAction::CycleFullscreenPolicy => {
+                self.cfg.smart.fullscreen_policy = self.cfg.smart.fullscreen_policy.next();
+            }
+            SettingAction::CyclePriorityPreset => {
+                let next = self.cfg.smart.priority_preset.next();
+                self.cfg.smart.priority_preset = next;
+                self.cfg.smart.priority_order = next.order();
+            }
+            SettingAction::ToggleRestorePeek => {
+                self.cfg.smart.restore_peek_after_activity =
+                    !self.cfg.smart.restore_peek_after_activity;
+            }
+            SettingAction::ToggleSmartKind(key) => {
+                let t = &mut self.cfg.smart.toggles;
+                match key {
+                    "volume" => t.volume = !t.volume,
+                    "brightness" => t.brightness = !t.brightness,
+                    "mute" => {
+                        let next = !(t.mute && t.mic_mute);
+                        t.mute = next;
+                        t.mic_mute = next;
+                    }
+                    "charging" => t.battery_charging = !t.battery_charging,
+                    "lowbat" => t.low_battery_warning = !t.low_battery_warning,
+                    "bt" => t.bluetooth = !t.bluetooth,
+                    "audiodev" => t.audio_device = !t.audio_device,
+                    "net" => {
+                        let next = !(t.network && t.internet);
+                        t.network = next;
+                        t.internet = next;
+                    }
+                    "usb" => t.usb = !t.usb,
+                    "locks" => t.key_locks = !t.key_locks,
+                    "privacy" => t.camera_mic_privacy = !t.camera_mic_privacy,
+                    "dlshot" => {
+                        let next = !(t.downloads && t.screenshot);
+                        t.downloads = next;
+                        t.file_transfers = next;
+                        t.screenshot = next;
+                    }
+                    _ => {}
+                }
+            }
+            SettingAction::StepSmartDur(slot, delta_ms) => {
+                let d = &mut self.cfg.smart.durations;
+                if slot == 0 {
+                    d.volume_brightness_ms =
+                        (d.volume_brightness_ms as i64 + delta_ms).clamp(800, 6000) as u64;
+                } else {
+                    d.warnings_notifications_ms =
+                        (d.warnings_notifications_ms as i64 + delta_ms).clamp(1500, 12000) as u64;
+                }
+            }
+            SettingAction::StepOpacity(d) => self.cfg.opacity = (self.cfg.opacity + d).clamp(0.5, 1.0),
+            SettingAction::StepOffsetY(d) => self.cfg.offset_y = (self.cfg.offset_y + d).clamp(0.0, 60.0),
+            SettingAction::StepSpeed(d) => self.cfg.animation_speed = (self.cfg.animation_speed + d).clamp(0.5, 2.0),
+            SettingAction::CycleMonitor => {
+                let mons = enumerate_monitors();
+                if mons.is_empty() {
+                    self.cfg.monitor_index = None;
+                } else {
+                    self.cfg.monitor_index = match self.cfg.monitor_index {
+                        None => Some(0),
+                        Some(i) if i + 1 < mons.len() => Some(i + 1),
+                        _ => None,
+                    };
+                }
+            }
+            SettingAction::ToggleNavLabels => {
+                self.cfg.hub.nav_display_mode = match self.cfg.hub.nav_display_mode {
+                    crate::core::config::NavDisplayMode::IconsOnly => {
+                        crate::core::config::NavDisplayMode::IconsAndText
+                    }
+                    crate::core::config::NavDisplayMode::IconsAndText => {
+                        crate::core::config::NavDisplayMode::IconsOnly
+                    }
+                };
+            }
+            SettingAction::ToggleHubHotkey => {
+                self.cfg.hub.search_hotkey_enabled = !self.cfg.hub.search_hotkey_enabled;
+            }
+            SettingAction::ResetHubTools => {
+                self.cfg.hub.restore_default();
+            }
+            SettingAction::StudioSelectTarget(is_tb) => {
+                self.studio_target_taskbar = is_tb;
+                self.render();
+                return;
+            }
+            SettingAction::StudioSyncBoth => {
+                if self.studio_target_taskbar {
+                    let g = self.cfg.island_glass.geometry_style;
+                    self.cfg.island_glass = self.cfg.taskbar_glass.clone();
+                    self.cfg.island_glass.geometry_style = g;
+                } else {
+                    let g = self.cfg.taskbar_glass.geometry_style;
+                    self.cfg.taskbar_glass = self.cfg.island_glass.clone();
+                    self.cfg.taskbar_glass.geometry_style = g;
+                }
+            }
+            SettingAction::SetGlassQuality(qm) => self.cfg.glass_quality = qm,
+            SettingAction::ApplyGlassPreset(p) => {
+                if self.studio_target_taskbar {
+                    self.cfg.taskbar_glass.apply_preset(p);
+                } else {
+                    self.cfg.island_glass.apply_preset(p);
+                }
+            }
+            SettingAction::SetGlassGeometry(gs) => {
+                if self.category == SettingsCategory::Taskbar || self.studio_target_taskbar {
+                    self.cfg.taskbar_glass.geometry_style = gs;
+                } else {
+                    self.cfg.island_glass.geometry_style = gs;
+                }
+            }
+            SettingAction::ToggleGlassAdaptiveContrast => {
+                let p = if self.studio_target_taskbar {
+                    &mut self.cfg.taskbar_glass
+                } else {
+                    &mut self.cfg.island_glass
+                };
+                p.adaptive_contrast = !p.adaptive_contrast;
+            }
+            SettingAction::SetGlassTint(rgb) => {
+                let p = if self.studio_target_taskbar {
+                    &mut self.cfg.taskbar_glass
+                } else {
+                    &mut self.cfg.island_glass
+                };
+                p.tint_color = rgb;
+            }
+            SettingAction::StepGlassProp(id, d) => {
+                let p = if self.studio_target_taskbar {
+                    &mut self.cfg.taskbar_glass
+                } else {
+                    &mut self.cfg.island_glass
+                };
+                match id {
+                    0 => p.blur_radius += d,
+                    1 => p.refraction_intensity += d,
+                    2 => p.transparency += d,
+                    3 => p.tint_strength += d,
+                    4 => p.reflection_intensity += d,
+                    5 => p.chromatic_dispersion += d,
+                    6 => p.edge_thickness += d,
+                    7 => p.shadow_intensity += d,
+                    8 => p.corner_curvature += d,
+                    _ => p.animation_speed += d,
+                }
+                p.clamp();
+            }
+            SettingAction::SetTaskbarMode(mode) => self.cfg.taskbar.mode = mode,
+            SettingAction::RestoreOriginalTaskbar => {
+                crate::integration::taskbar_shell::emergency_restore_shell_taskbar();
+                self.cfg.taskbar.mode = crate::core::config::TaskbarOperatingMode::Companion;
+            }
+            SettingAction::SetTaskbarVisibility(v) => self.cfg.taskbar.visibility = v,
+            SettingAction::SetTaskbarAlign(a) => self.cfg.taskbar.alignment = a,
+            SettingAction::StepTaskbarMetric(id, d) => match id {
+                0 => self.cfg.taskbar.height_px = (self.cfg.taskbar.height_px + d).clamp(40.0, 68.0),
+                1 => self.cfg.taskbar.icon_size_px = (self.cfg.taskbar.icon_size_px + d).clamp(22.0, 38.0),
+                _ => self.cfg.taskbar.icon_spacing_px = (self.cfg.taskbar.icon_spacing_px + d).clamp(4.0, 18.0),
+            },
+            SettingAction::ToggleTaskbarOpt(id) => match id {
+                0 => self.cfg.taskbar.dock_magnification = !self.cfg.taskbar.dock_magnification,
+                1 => self.cfg.taskbar.hover_previews = !self.cfg.taskbar.hover_previews,
+                2 => self.cfg.taskbar.show_running_indicators = !self.cfg.taskbar.show_running_indicators,
+                3 => self.cfg.taskbar.show_window_count = !self.cfg.taskbar.show_window_count,
+                _ => self.cfg.taskbar.auto_hide_fullscreen = !self.cfg.taskbar.auto_hide_fullscreen,
+            },
+            SettingAction::ToggleTaskbarWidget(id) => {
+                let w = &mut self.cfg.taskbar.widgets;
+                match id {
+                    0 => w.start_button = !w.start_button,
+                    1 => w.media = !w.media,
+                    2 => w.focus = !w.focus,
+                    3 => {
+                        let next = !w.battery;
+                        w.battery = next;
+                        w.volume = next;
+                        w.network = next;
+                        w.bluetooth = next;
+                        w.brightness = next;
+                    }
+                    4 => w.notifications = !w.notifications,
+                    5 => w.clock = !w.clock,
+                    _ => w.show_desktop = !w.show_desktop,
+                }
+            }
+            SettingAction::ResetDefaults => {
+                self.cfg = Config::default();
+                set_launch_at_startup(self.cfg.launch_at_startup);
+                let rm_def = self.cfg.reduced_motion;
+                let spd_def = self.cfg.animation_speed;
+
+                let p_idx = Preset::all().iter().position(|x| *x == self.cfg.preset).unwrap_or(1);
+                self.preset_portal.select(
+                    p_idx,
+                    IndicatorRect {
+                        x: 24.0 + p_idx as f32 * 106.0,
+                        y: 130.0,
+                        w: 100.0,
+                        h: 28.0,
+                        radius: 14.0,
+                    },
+                    rm_def,
+                    spd_def,
+                );
+                let bg_idx = bg_index(self.cfg.background_style);
+                self.bg_portal.select(
+                    bg_idx,
+                    IndicatorRect {
+                        x: 24.0 + bg_idx as f32 * 213.0,
+                        y: 208.0,
+                        w: 206.0,
+                        h: 28.0,
+                        radius: 14.0,
+                    },
+                    rm_def,
+                    spd_def,
+                );
+                let h_idx = hover_index(self.cfg.hover_behavior);
+                self.hover_portal.select(
+                    h_idx,
+                    IndicatorRect {
+                        x: 24.0 + h_idx as f32 * 213.0,
+                        y: 130.0,
+                        w: 206.0,
+                        h: 28.0,
+                        radius: 14.0,
+                    },
+                    rm_def,
+                    spd_def,
+                );
+                let c_idx = click_index(self.cfg.click_behavior);
+                self.click_portal.select(
+                    c_idx,
+                    IndicatorRect {
+                        x: 24.0 + c_idx as f32 * 213.0,
+                        y: 208.0,
+                        w: 206.0,
+                        h: 28.0,
+                        radius: 14.0,
+                    },
+                    rm_def,
+                    spd_def,
+                );
+                let pm_idx = self.cfg.sysmon.perf_mode.index();
+                self.sysmon_perf_portal.select(
+                    pm_idx,
+                    IndicatorRect {
+                        x: 24.0 + pm_idx as f32 * 213.0,
+                        y: 324.0,
+                        w: 206.0,
+                        h: 26.0,
+                        radius: 13.0,
+                    },
+                    rm_def,
+                    spd_def,
+                );
+            }
+            SettingAction::Close => {
+                self.closed = true;
+                return;
+            }
+        }
+        let _ = self.cfg.save();
+        self.bus.push(AppEvent::ConfigUpdated);
+        self.render();
+    }
+}
+
+fn bg_index(bg: BackgroundStyle) -> usize {
+    match bg {
+        BackgroundStyle::PureBlack => 0,
+        BackgroundStyle::LiquidGlass => 1,
+        BackgroundStyle::SpatialGlass => 2,
+    }
+}
+
+fn hover_index(hb: HoverBehavior) -> usize {
+    match hb {
+        HoverBehavior::SubtleLift => 0,
+        HoverBehavior::ExpandPreview => 1,
+        HoverBehavior::None => 2,
+    }
+}
+
+fn click_index(cb: ClickBehavior) -> usize {
+    match cb {
+        ClickBehavior::ToggleExpand => 0,
+        ClickBehavior::TogglePlayPause => 1,
+        ClickBehavior::OpenSettings => 2,
+    }
+}
+
+fn reveal_index(rv: crate::core::config::HoverRevealTarget) -> usize {
+    match rv {
+        crate::core::config::HoverRevealTarget::Compact => 0,
+        crate::core::config::HoverRevealTarget::Expanded => 1,
+    }
+}
+
+unsafe fn make_fmt(
+    dev: &RenderDevice,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    size: f32,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat> {
+    let fmt = dev.dwrite_factory.CreateTextFormat(
+        w!("Segoe UI Variable Text"),
+        None,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("en-us"),
+    )?;
+    fmt.SetTextAlignment(align)?;
+    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(fmt)
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;
+    if !ptr.is_null() {
+        let cell = Rc::from_raw(ptr);
+        let cell_clone = cell.clone();
+        std::mem::forget(cell);
+
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                    state.render();
+                }
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_PORTAL_ID {
+                    if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                        state.render();
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_SIZE | WM_DPICHANGED => {
+                if msg == WM_DPICHANGED {
+                    let rc = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let cw = (client.right - client.left).max(1) as u32;
+                let ch = (client.bottom - client.top).max(1) as u32;
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                    let _ = state.dev.resize(cw, ch, dpi);
+                    state.render();
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let scale = dpi / 96.0;
+                let px = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+                let py = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+                let mut should_hide = false;
+                if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                    state.handle_click(px, py);
+                    should_hide = state.closed;
+                }
+                if should_hide {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                    state.closed = true;
+                }
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                if let Ok(mut state) = cell_clone.try_borrow_mut() {
+                    state.closed = true;
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

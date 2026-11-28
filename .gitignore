@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.log
+*.tmp
+dbg_err.txt
+dbg_out.txt
+err.txt

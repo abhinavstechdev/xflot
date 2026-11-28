@@ -1,0 +1,9 @@
+=== xflot Native Benchmark Suite ===
+Adapter Mode: Hardware GPU (D3D11/D2D/DComp)
+Startup: 1182.67 ms | Idle Working Set: 10.59 MB | Idle Private Bytes: 171.89 MB
+Compact Working Set: 35.48 MB | Active/Expanded Working Set: 38.10 MB | Post-Stress Working Set: 49.92 MB
+SysMon Bento Working Set: 49.45 MB | Avg SysMon PDH Sample: 13.29 ms | Process CPU: 8.53%
+Avg Frame Time (incl. VSync): 6.165 ms | Max Frame Time: 10.420 ms | Frames: 931 | Drops: 731
+Taskbar Disabled Working Set: 52.65 MB | Taskbar Companion Working Set: 96.71 MB (+44.05 MB)
+Liquid Glass Taskbar Frame (Eco / Balanced / Ultra): 6.134 ms / 6.458 ms / 6.167 ms
+Memory Delta (Stress - Compact): 14.430 MB
