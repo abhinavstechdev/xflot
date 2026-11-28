@@ -1,0 +1,223 @@
+name: CI & Release (Windows)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_channel:
+        description: 'Release channel to publish'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - dev
+      release_tag:
+        description: 'Version tag when publishing manually (e.g. v0.2.2)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test-release:
+    name: Build, Test & Package (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSYS2 MinGW64 (windres & GNU toolchain)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Setup Rust stable-x86_64-pc-windows-gnu
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-gnu-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gnu-
+
+      - name: Determine release channel and monotonic build number
+        id: meta
+        shell: pwsh
+        run: |
+          $counter = Get-Content build/build_counter.json -Raw | ConvertFrom-Json
+          $baseNum = [int64]$counter.build_number
+          $runOffset = [int64]${{ github.run_number }} + 100
+          $buildNum = [Math]::Max($baseNum, $runOffset)
+
+          $isTag = "${{ github.ref_type }}" -eq "tag"
+          $isManual = "${{ github.event_name }}" -eq "workflow_dispatch"
+          $channel = "dev"
+          $tag = "dev-latest"
+          $isPrerelease = "true"
+          $publish = "false"
+
+          if ($isTag) {
+            $channel = "stable"
+            $tag = "${{ github.ref_name }}"
+            $isPrerelease = "false"
+            $publish = "true"
+          } elseif ($isManual) {
+            $channel = "${{ inputs.release_channel }}"
+            if ($channel -eq "stable") {
+              $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+              $tag = if ("${{ inputs.release_tag }}".Trim()) { "${{ inputs.release_tag }}".Trim() } else { "v$cargoVer" }
+              $isPrerelease = "false"
+            } else {
+              $tag = "dev-latest"
+              $isPrerelease = "true"
+            }
+            $publish = "true"
+          } elseif ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main") {
+            $channel = "dev"
+            $tag = "dev-latest"
+            $isPrerelease = "true"
+            $publish = "true"
+          }
+
+          $counter.build_number = $buildNum
+          $counter.channel = $channel
+          $counter | ConvertTo-Json | Out-File -Encoding ascii build/build_counter.json
+
+          "build_number=$buildNum" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
+
+      - name: Run automated test suite
+        shell: pwsh
+        env:
+          XFLOT_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          cargo test -- --test-threads=2
+
+      - name: Build production binaries, installer, manifest & checksums
+        shell: pwsh
+        env:
+          XFLOT_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          XFLOT_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          $notes = (git log -5 --pretty=format:"- %h %s" | Out-String).Trim()
+          powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1 `
+            -SkipBump `
+            -Channel "${{ steps.meta.outputs.channel }}" `
+            -ReleaseTag "${{ steps.meta.outputs.tag }}" `
+            -ReleaseNotes $notes
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xflot-${{ steps.meta.outputs.channel }}-build-${{ steps.meta.outputs.build_number }}
+          path: |
+            dist/xflot-setup-x64.exe
+            dist/xflot-windows-x64-portable.zip
+            dist/xflot.exe
+            dist/xflot-cli.exe
+            dist/xflot-release.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (Stable on tags/manual, Prerelease on main dev)
+        if: steps.meta.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ch = "${{ steps.meta.outputs.channel }}"
+          $bnum = "${{ steps.meta.outputs.build_number }}"
+          $pre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $relMeta = Get-Content dist/xflot-release.json -Raw | ConvertFrom-Json
+          $ver = $relMeta.version
+
+          $title = if ($pre) {
+            "xflot Dev Build $bnum (v$ver)"
+          } else {
+            "xflot $tag — Build $bnum"
+          }
+
+          $notesFile = "dist/RELEASE_NOTES.md"
+          @"
+## $title
+
+- **Channel**: ``$ch``
+- **Version**: ``v$ver`` (Build ``$bnum``)
+- **Commit**: ``$($relMeta.git_commit)``
+- **Data Schema**: ``v$($relMeta.data_schema_version)``
+
+### Changes
+$($relMeta.release_notes)
+
+### SHA-256 Checksums
+``````
+$(Get-Content dist/SHA256SUMS.txt -Raw)
+``````
+"@ | Out-File -Encoding utf8 $notesFile
+
+          $assets = @(
+            "dist/xflot-setup-x64.exe",
+            "dist/xflot-windows-x64-portable.zip",
+            "dist/xflot.exe",
+            "dist/xflot-cli.exe",
+            "dist/xflot-release.json",
+            "dist/SHA256SUMS.txt"
+          )
+
+          $exists = $false
+          try {
+            gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($pre) {
+            if ($exists) {
+              gh release edit $tag --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease
+              gh release upload $tag @assets --repo "${{ github.repository }}" --clobber
+            } else {
+              git tag -f $tag
+              git push -f origin $tag
+              gh release create $tag @assets --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease
+            }
+          } else {
+            if ($exists) {
+              gh release edit $tag --repo "${{ github.repository }}" --title $title --notes-file $notesFile --prerelease=false --latest
+              gh release upload $tag @assets --repo "${{ github.repository }}" --clobber
+            } else {
+              gh release create $tag @assets --repo "${{ github.repository }}" --title $title --notes-file $notesFile --latest
+            }
+          }
